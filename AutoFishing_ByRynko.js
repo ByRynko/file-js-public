@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.6 - Lean
+// @name         Neotopia Fishing Auto V3.15.6 - Kurama Shippuden
 // @namespace    neotopia-fishing-auto
 // @version      3.15.6
-// @description  Auto fishing loop with hold safety watchdog, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and rainbow minimized title.
+// @description  Auto fishing loop with hold safety watchdog, 5-minute no-gems auto stop, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and Naruto Shippuden Kurama nine-tails dark theme.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -20,6 +20,7 @@
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
     safetyWatchdogIntervalMs: 25,
+    noGemsTimeoutMs: 5 * 60 * 1000,
     sampleIntervalMs: 60,
     castTapGapMs: 450,
     doorTapGapMs: 450,
@@ -65,6 +66,7 @@
 
   const STOP_LABELS = {
     user_stop: 'dihentikan manual',
+    no_gems_timeout: 'tidak ada penambahan gems selama 5 menit',
     reel_panel_missing: 'panel reel hilang',
     reel_panel_not_detected_after_bite_tap: 'panel reel tidak muncul setelah tap',
     bite_wait_timeout: 'timeout menunggu gigitan',
@@ -121,6 +123,7 @@
     autoRunning: false,
     autoRunStartedAt: null,
     autoActiveAccumMs: 0,
+    lastGemGainAt: null,
     trackTimer: null,
     reel: null,
     fishTrack: null,
@@ -378,6 +381,14 @@
     if (now() - state.autoHoldStartedAt >= CFG.autoMaxHoldMs) attemptAutoRelease();
   }
 
+  function enforceNoGemsSafety(t = now()) {
+    if (!state.autoRunning) return;
+    if (state.lastGemGainAt == null) state.lastGemGainAt = t;
+    if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
+      stopAuto('no_gems_timeout');
+    }
+  }
+
   function setAutoHold(hold, force = false) {
     if (!state.autoRunning || hold === state.autoHeld) return;
     const t = now();
@@ -512,6 +523,7 @@
         state.catchCount++;
         state.catchesSinceDoor++;
         state.totalGems += gems;
+        state.lastGemGainAt = t;
         updatePanel();
       }
     } else if (state.catchActive && t - state.catchLastReadableAt > CFG.catchEndGapMs) {
@@ -566,6 +578,11 @@
   function processAutoPhases() {
     if (!state.autoRunning) return;
     const t = now();
+    if (state.lastGemGainAt == null) state.lastGemGainAt = t;
+    if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
+      stopAuto('no_gems_timeout');
+      return;
+    }
     const elapsed = t - state.autoPhaseStartedAt;
 
     if (state.autoPhase === 'casting_bait' && elapsed >= 120) {
@@ -798,6 +815,7 @@
     const t = now();
     state.autoRunning = true;
     state.autoRunStartedAt = t;
+    state.lastGemGainAt = t;
     state.autoHeld = false;
     state.autoHoldStartedAt = null;
     state.autoLastSwitchAt = 0;
@@ -829,6 +847,7 @@
     }
     state.autoRunning = false;
     state.autoRunStartedAt = null;
+    state.lastGemGainAt = null;
     if (state.autoHeld) attemptAutoRelease();
     clearInterval(state.trackTimer);
     state.trackTimer = null;
@@ -855,11 +874,11 @@
 
   const calibrationMarkers = {};
   const MARKER_SPECS = [
-    { key: 'bait', label: 'U', color: '#ff9f43', title: 'Posisi umpan' },
-    { key: 'water', label: 'A', color: '#35d7ff', title: 'Posisi air' },
-    { key: 'price', label: 'G', color: '#7ee787', title: 'Area gems' },
-    { key: 'punch', label: 'K', color: '#fb7185', title: 'Posisi punch' },
-    { key: 'door', label: 'P', color: '#c084fc', title: 'Posisi door' }
+    { key: 'bait', label: 'U', color: '#ff9f1c', title: 'Posisi umpan' },
+    { key: 'water', label: 'A', color: '#38bdf8', title: 'Posisi air' },
+    { key: 'price', label: 'G', color: '#4ade80', title: 'Area gems' },
+    { key: 'punch', label: 'K', color: '#ff3b1f', title: 'Posisi punch' },
+    { key: 'door', label: 'P', color: '#f43f5e', title: 'Posisi door' }
   ];
   const CAL_LABELS = { bait: 'umpan', water: 'area air', price: 'area gems', punch: 'punch', door: 'door' };
 
@@ -875,7 +894,7 @@
       if (!marker) {
         marker = document.createElement('div');
         marker.setAttribute('aria-hidden', 'true');
-        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid white;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#071018;box-shadow:0 0 0 2px #0009,0 0 8px #fff9;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
+        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid #fff3e6;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#140507;box-shadow:0 0 0 2px #000c,0 0 8px #ff4d2999;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
         document.documentElement.appendChild(marker);
         calibrationMarkers[spec.key] = marker;
         marker.textContent = spec.label;
@@ -909,22 +928,39 @@
   }
   document.addEventListener('pointerdown', onPointerDown, true);
 
-  // ---------- Rainbow Style for Minimized Brand ----------
+  // ---------- Kurama Shippuden Theme & Rainbow Minimized Brand ----------
 
   const styleEl = document.createElement('style');
   styleEl.textContent = `
+    @keyframes nfaKuramaChakraPulse {
+      0%, 100% {
+        box-shadow: 0 6px 20px rgba(0,0,0,0.85), 0 0 10px rgba(255,59,31,0.35);
+        border-color: #991b1b;
+      }
+      50% {
+        box-shadow: 0 6px 24px rgba(0,0,0,0.92), 0 0 16px rgba(255,107,26,0.62);
+        border-color: #ef4444;
+      }
+    }
     @keyframes nfaRainbowCycle {
-      0% { color: #ff6b6b; text-shadow: 0 0 8px rgba(255,107,107,0.45); }
-      17% { color: #ffd166; text-shadow: 0 0 8px rgba(255,209,102,0.45); }
-      34% { color: #7ee787; text-shadow: 0 0 8px rgba(126,231,135,0.45); }
-      51% { color: #48cae4; text-shadow: 0 0 8px rgba(72,202,228,0.45); }
-      68% { color: #a78bfa; text-shadow: 0 0 8px rgba(167,139,250,0.45); }
-      85% { color: #f472b6; text-shadow: 0 0 8px rgba(244,114,182,0.45); }
-      100% { color: #ff6b6b; text-shadow: 0 0 8px rgba(255,107,107,0.45); }
+      0% { color: #ff6b6b; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      17% { color: #ffbe55; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      34% { color: #7ee787; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      51% { color: #56cfe1; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      68% { color: #c77dff; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      85% { color: #ff758f; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+      100% { color: #ff6b6b; text-shadow: 0 1px 6px rgba(0,0,0,0.9); }
+    }
+    #neotopia-fishing-auto-panel.nfa-kurama-active {
+      animation: nfaKuramaChakraPulse 2.2s ease-in-out infinite;
     }
     .nfa-rainbow-title {
       animation: nfaRainbowCycle 2.4s linear infinite;
       letter-spacing: 0.2px;
+    }
+    #neotopia-fishing-auto-panel button {
+      font-family: Arial, sans-serif;
+      cursor: pointer;
     }
   `;
   document.documentElement.appendChild(styleEl);
@@ -933,70 +969,70 @@
 
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;background:#101924;color:#eef5fb;border:1px solid #3c5b70;border-radius:11px;padding:9px;font:12px/1.35 Arial,sans-serif;box-shadow:0 4px 16px #0009;width:274px;max-width:calc(100vw - 16px);max-height:74vh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;background:linear-gradient(180deg,#180608 0%,#0f0406 100%);color:#fff5f2;border:1px solid #8b1e1e;border-radius:11px;padding:9px;font:12px/1.35 Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.85);width:278px;max-width:calc(100vw - 16px);max-height:74vh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;box-sizing:border-box;';
   panel.innerHTML = `
-    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;margin:-1px -1px 8px;padding:7px 8px;border-radius:8px;background:#193447;border:1px solid #2d5670;cursor:move;touch-action:none;user-select:none;-webkit-user-select:none">
-      <span id="nfa-title-text">☰ Auto Fishing V${CFG.version}</span>
-      <span style="display:flex;align-items:center;gap:6px">
-        <span id="nfa-badge" style="font-size:10px;padding:2px 7px;border-radius:10px;background:#243846;color:#b8cedc">OFF</span>
-        <button data-act="minimize" style="padding:2px 8px;border:0;border-radius:5px;background:#2b536b;color:#fff;font-weight:700">−</button>
+    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;margin:-1px -1px 8px;padding:7px 8px;border-radius:8px;background:linear-gradient(90deg,#3b090e 0%,#24060a 100%);border:1px solid #9e2323;cursor:move;touch-action:none;user-select:none;-webkit-user-select:none">
+      <span id="nfa-title-text" style="color:#ffedd5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">🦊 Auto Fishing V${CFG.version}</span>
+      <span style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <span id="nfa-badge" style="font-size:10px;padding:2px 7px;border-radius:10px;background:#2a1215;color:#e7c5be;border:1px solid #572429">OFF</span>
+        <button data-act="minimize" style="padding:2px 8px;border:1px solid #b93829;border-radius:5px;background:#4a1214;color:#fff7ed;font-weight:700">−</button>
       </span>
     </div>
 
-    <div id="nfa-mini-summary" style="display:none;align-items:center;justify-content:space-between;gap:6px;background:#132824;border:1px solid #255c4d;border-radius:8px;padding:6px 7px;font-size:11px;font-weight:700">
-      <span id="nfa-mini-gems" style="color:#e8fff5;white-space:nowrap">💎 0</span>
-      <button data-act="autoToggle" style="border:0;border-radius:6px;padding:4px 8px;background:#238b5b;color:#fff;font-weight:700;font-size:10px;white-space:nowrap">Start Auto</button>
-      <span id="nfa-mini-runtime" style="color:#9fd8c0;font-variant-numeric:tabular-nums;white-space:nowrap">⏱️ 00:00:00</span>
+    <div id="nfa-mini-summary" style="display:none;align-items:center;justify-content:space-between;gap:6px;background:#21080b;border:1px solid #8c2323;border-radius:8px;padding:6px 7px;font-size:11px;font-weight:700">
+      <span id="nfa-mini-gems" style="color:#ffe8cc;white-space:nowrap">💎 0</span>
+      <button data-act="autoToggle" style="border:1px solid #4ade80;border-radius:6px;padding:4px 8px;background:#166534;color:#ffffff;font-weight:700;font-size:11px;white-space:nowrap">Start Auto</button>
+      <span id="nfa-mini-runtime" style="color:#ffb4a2;font-variant-numeric:tabular-nums;white-space:nowrap">⏱️ 00:00:00</span>
     </div>
 
     <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
-      <div style="background:#132824;border:1px solid #255c4d;border-radius:8px;padding:7px 8px">
-        <div style="font-size:10px;color:#7ee7b7;font-weight:700">AKUMULASI GEMS</div>
-        <div id="nfa-total-gems" style="font-size:15px;font-weight:700;color:#e8fff5;margin-top:2px">💎 0</div>
-        <div id="nfa-gems-meta" style="font-size:10px;color:#9fd8c0;margin-top:2px">0 tangkapan · avg 0</div>
+      <div style="background:#21080b;border:1px solid #7f1d1d;border-radius:8px;padding:7px 8px">
+        <div style="font-size:10px;color:#ff9e7d;font-weight:700">AKUMULASI GEMS</div>
+        <div id="nfa-total-gems" style="font-size:15px;font-weight:700;color:#fff7ed;margin-top:2px">💎 0</div>
+        <div id="nfa-gems-meta" style="font-size:10px;color:#f5c2b0;margin-top:2px">0 tangkapan · avg 0</div>
       </div>
-      <div style="background:#142433;border:1px solid #264c6b;border-radius:8px;padding:7px 8px">
-        <div style="font-size:10px;color:#7cc8ff;font-weight:700">STATUS AKSI</div>
-        <div id="nfa-action" style="font-size:14px;font-weight:700;color:#f3f8fc;margin-top:2px">IDLE</div>
-        <div id="nfa-last-gems" style="font-size:10px;color:#a8cde6;margin-top:2px">Terakhir: —</div>
+      <div style="background:#24090d;border:1px solid #8c2323;border-radius:8px;padding:7px 8px">
+        <div style="font-size:10px;color:#ffb36b;font-weight:700">STATUS AKSI</div>
+        <div id="nfa-action" style="font-size:14px;font-weight:700;color:#fff5f2;margin-top:2px">IDLE</div>
+        <div id="nfa-last-gems" style="font-size:10px;color:#f5c2b0;margin-top:2px">Terakhir: —</div>
       </div>
     </div>
 
     <div class="nfa-full-body" style="margin-bottom:7px">
-      <button data-act="autoToggle" style="width:100%;border:0;border-radius:7px;padding:7px;background:#238b5b;color:#fff;font-weight:700;font-size:11px">Start Auto</button>
+      <button data-act="autoToggle" style="width:100%;border:1px solid #4ade80;border-radius:7px;padding:7px 8px;background:#166534;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
     </div>
 
     <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;margin-bottom:5px">
-      <button data-act="calBait" style="border:1px solid #785324;border-radius:6px;padding:6px 4px;background:#3a2914;color:#ffd28a;font-size:11px;font-weight:700">Set Umpan</button>
-      <button data-act="calWater" style="border:1px solid #245978;border-radius:6px;padding:6px 4px;background:#142d3d;color:#9ad8ff;font-size:11px;font-weight:700">Set Air</button>
+      <button data-act="calBait" style="border:1px solid #b45309;border-radius:6px;padding:6px 5px;background:#3b1806;color:#ffedd5;font-size:11px;font-weight:700">Set Umpan</button>
+      <button data-act="calWater" style="border:1px solid #0369a1;border-radius:6px;padding:6px 5px;background:#0c283b;color:#e0f2fe;font-size:11px;font-weight:700">Set Air</button>
     </div>
     <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:6px">
-      <button data-act="calPrice" style="border:1px solid #25634e;border-radius:6px;padding:6px 4px;background:#143328;color:#98f2c7;font-size:11px;font-weight:700">Set Gems</button>
-      <button data-act="calPunch" style="border:1px solid #782d3a;border-radius:6px;padding:6px 4px;background:#38141c;color:#ffb3c1;font-size:11px;font-weight:700">Set Punch</button>
-      <button data-act="calDoor" style="border:1px solid #5c3878;border-radius:6px;padding:6px 4px;background:#281736;color:#dfb8ff;font-size:11px;font-weight:700">Set Door</button>
+      <button data-act="calPrice" style="border:1px solid #15803d;border-radius:6px;padding:6px 4px;background:#0d2e1b;color:#dcfce7;font-size:11px;font-weight:700">Set Gems</button>
+      <button data-act="calPunch" style="border:1px solid #dc2626;border-radius:6px;padding:6px 4px;background:#3d0c11;color:#fee2e2;font-size:11px;font-weight:700">Set Punch</button>
+      <button data-act="calDoor" style="border:1px solid #be185d;border-radius:6px;padding:6px 4px;background:#360a1f;color:#fce7f3;font-size:11px;font-weight:700">Set Door</button>
     </div>
 
-    <div class="nfa-full-body" style="display:flex;align-items:center;justify-content:space-between;gap:6px;background:#131d29;border:1px solid #283c4d;border-radius:7px;padding:5px 7px;margin-bottom:6px;font-size:10px">
-      <span id="nfa-door-cycle-label" style="color:#d8c4f0;font-weight:700">Door tiap: 5 ikan (0)</span>
+    <div class="nfa-full-body" style="display:flex;align-items:center;justify-content:space-between;gap:6px;background:#1d080b;border:1px solid #6b1d22;border-radius:7px;padding:5px 7px;margin-bottom:6px;font-size:11px">
+      <span id="nfa-door-cycle-label" style="color:#ffd6cc;font-weight:700">Door tiap: 5 ikan (0)</span>
       <span style="display:flex;gap:4px">
-        <button data-act="doorMinus" style="padding:2px 7px;border:0;border-radius:5px;background:#273947;color:#fff;font-weight:700">−</button>
-        <button data-act="doorPlus" style="padding:2px 7px;border:0;border-radius:5px;background:#273947;color:#fff;font-weight:700">+</button>
+        <button data-act="doorMinus" style="padding:2px 8px;border:1px solid #8c2d33;border-radius:5px;background:#361014;color:#ffffff;font-weight:700;font-size:11px">−</button>
+        <button data-act="doorPlus" style="padding:2px 8px;border:1px solid #8c2d33;border-radius:5px;background:#361014;color:#ffffff;font-weight:700;font-size:11px">+</button>
       </span>
     </div>
 
     <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-bottom:7px">
-      <button data-act="toggleMarkers" style="border:1px solid #355063;border-radius:6px;padding:5px 4px;background:#1a2936;color:#d6e6f2;font-size:10px">Lingkaran</button>
-      <button data-act="resetTotal" style="border:1px solid #69343a;border-radius:6px;padding:5px 4px;background:#33191d;color:#ffb4bc;font-size:10px">Reset Gems</button>
+      <button data-act="toggleMarkers" style="border:1px solid #7f2d2d;border-radius:6px;padding:6px 5px;background:#260d11;color:#ffe4de;font-size:11px;font-weight:700">Lingkaran</button>
+      <button data-act="resetTotal" style="border:1px solid #991b1b;border-radius:6px;padding:6px 5px;background:#380b10;color:#fecaca;font-size:11px;font-weight:700">Reset Gems</button>
     </div>
 
-    <div class="nfa-full-body" style="background:#0c141d;border:1px solid #243847;border-radius:7px;padding:6px 7px;font-size:10px;color:#a8c1d1">
+    <div class="nfa-full-body" style="background:#110406;border:1px solid #5c181d;border-radius:7px;padding:6px 7px;font-size:10px;color:#e6bdb6">
       <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
       <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
-      <div id="nfa-debug" style="margin-top:2px;color:#839eb0">Baca gems: —</div>
+      <div id="nfa-debug" style="margin-top:2px;color:#c9968e">Baca gems: —</div>
     </div>
 
-    <div id="nfa-message" class="nfa-full-body" style="margin-top:5px;font-size:11px;color:#f4d58a"></div>
-    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#839eb0">Jika kontrol salah, tekan Stop Auto.</div>
+    <div id="nfa-message" class="nfa-full-body" style="margin-top:5px;font-size:11px;font-weight:700;color:#ffbe55"></div>
+    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#c9968e">Jika kontrol salah, tekan Stop Auto.</div>
   `;
 
   function setDoorAfterCatches(val) {
@@ -1021,8 +1057,9 @@
       titleTextEl.textContent = 'AutoFishing By Rynko';
       titleTextEl.classList.add('nfa-rainbow-title');
     } else {
-      titleTextEl.textContent = `☰ Auto Fishing V${CFG.version}`;
+      titleTextEl.textContent = `🦊 Auto Fishing V${CFG.version}`;
       titleTextEl.classList.remove('nfa-rainbow-title');
+      titleTextEl.style.color = '#ffedd5';
     }
   }
 
@@ -1111,14 +1148,19 @@
 
   function updatePanel() {
     const t = now();
+    panel.classList.toggle('nfa-kurama-active', state.autoRunning);
+
     const badge = panel.querySelector('#nfa-badge');
     badge.textContent = state.autoRunning ? 'ON' : 'OFF';
-    badge.style.background = state.autoRunning ? '#1e5c42' : '#243846';
-    badge.style.color = state.autoRunning ? '#8ef5c2' : '#b8cedc';
+    badge.style.background = state.autoRunning ? '#7f1d1d' : '#2a1215';
+    badge.style.color = state.autoRunning ? '#ffedd5' : '#e7c5be';
+    badge.style.borderColor = state.autoRunning ? '#ff5722' : '#572429';
 
     panel.querySelectorAll('[data-act="autoToggle"]').forEach(btn => {
       btn.textContent = state.autoRunning ? 'Stop Auto' : 'Start Auto';
-      btn.style.background = state.autoRunning ? '#9e333b' : '#238b5b';
+      btn.style.background = state.autoRunning ? '#991b1b' : '#166534';
+      btn.style.borderColor = state.autoRunning ? '#f87171' : '#4ade80';
+      btn.style.color = '#ffffff';
     });
 
     const totalGemsText = `💎 ${formatNum(state.totalGems)}`;
@@ -1131,8 +1173,8 @@
       ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase())
       : 'IDLE';
     actionEl.style.color = state.autoRunning
-      ? (state.autoPhase === 'reel' && state.autoHeld ? '#ffd166' : '#7cc8ff')
-      : '#c2d4e0';
+      ? (state.autoPhase === 'reel' && state.autoHeld ? '#ffbe55' : '#ff8a65')
+      : '#e6bdb6';
 
     const avg = state.catchCount > 0 ? Math.round(state.totalGems / state.catchCount) : 0;
     panel.querySelector('#nfa-total-gems').textContent = totalGemsText;
@@ -1182,6 +1224,11 @@
   updatePanel();
 
   setInterval(enforceHoldSafety, CFG.safetyWatchdogIntervalMs);
-  setInterval(() => { processAutoPhases(); updatePanel(); }, 100);
+  setInterval(() => {
+    const t = now();
+    enforceNoGemsSafety(t);
+    processAutoPhases();
+    updatePanel();
+  }, 100);
   setInterval(scanCatch, CFG.catchScanIntervalMs);
 })();
