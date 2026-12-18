@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         Neotopia Fishing Auto V3.15.6 - Simple Neon Border
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7
+// @version      3.16.0
 // @description  Auto fishing loop with hold safety watchdog, configurable no-gems auto stop, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and thick black-blue-white neon border panel.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
-// @grant        GM_getValue
-// @grant        GM_setValue
+// @grant        none
 // ==/UserScript==
 
 (() => {
@@ -16,7 +15,7 @@
   if (existingPanel) existingPanel.remove();
 
   const CFG = {
-    version: '3.15.7',
+    version: '3.16.0',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
@@ -24,6 +23,8 @@
     gemsGuardMinutesKey: 'nfa-gems-guard-minutes',
     gemsGuardMinMinutes: 1,
     gemsGuardMaxMinutes: 60,
+    baitRetryMaxAttempts: 6,
+    baitRetryDelayMs: 350,
     safetyWatchdogIntervalMs: 25,
     noGemsTimeoutMs: 5 * 60 * 1000,
     sampleIntervalMs: 60,
@@ -84,32 +85,6 @@
     input_target_unavailable: 'target input tidak tersedia'
   };
 
-  function tmGet(key, fallback) {
-    try {
-      if (typeof GM_getValue === 'function') {
-        const v = GM_getValue(key, undefined);
-        if (v !== undefined) return v;
-      }
-    } catch (_) {}
-    try {
-      const raw = localStorage.getItem(key);
-      return raw !== null ? raw : fallback;
-    } catch (_) {
-      return fallback;
-    }
-  }
-
-  function tmSet(key, value) {
-    try {
-      if (typeof GM_setValue === 'function') {
-        GM_setValue(key, value);
-      }
-    } catch (_) {}
-    try {
-      localStorage.setItem(key, String(value));
-    } catch (_) {}
-  }
-
   const now = () => performance.now();
   const round = (n, d = 2) => Number.isFinite(n) ? Number(n.toFixed(d)) : null;
   const clamp01 = v => Math.max(0, Math.min(1, v));
@@ -157,6 +132,8 @@
     lastGemGainAt: null,
     gemsGuardEnabled: true,
     gemsGuardMinutes: 5,
+    baitTapAttempts: 0,
+    baitLastAttemptAt: 0,
     trackTimer: null,
     reel: null,
     fishTrack: null,
@@ -219,24 +196,24 @@
     const rawCycles = Number(localStorage.getItem(CFG.doorCyclesStorageKey));
     if (Number.isFinite(rawCycles) && rawCycles >= 0) state.doorAfterCatches = Math.floor(rawCycles);
   } catch (_) {}
-
-  const savedGuardEnabled = tmGet(CFG.gemsGuardEnabledKey, '1');
-  state.gemsGuardEnabled = savedGuardEnabled === true || savedGuardEnabled === '1' || savedGuardEnabled === 'true';
-
-  const savedGuardMinutes = Number(tmGet(CFG.gemsGuardMinutesKey, 5));
-  if (Number.isFinite(savedGuardMinutes)) {
-    state.gemsGuardMinutes = Math.max(
-      CFG.gemsGuardMinMinutes,
-      Math.min(CFG.gemsGuardMaxMinutes, Math.floor(savedGuardMinutes))
-    );
-  }
+  try {
+    const rawGuard = localStorage.getItem(CFG.gemsGuardEnabledKey);
+    if (rawGuard !== null) state.gemsGuardEnabled = rawGuard === '1' || rawGuard === 'true';
+  } catch (_) {}
+  try {
+    const rawMins = Number(localStorage.getItem(CFG.gemsGuardMinutesKey));
+    if (Number.isFinite(rawMins)) {
+      state.gemsGuardMinutes = Math.max(
+        CFG.gemsGuardMinMinutes,
+        Math.min(CFG.gemsGuardMaxMinutes, Math.floor(rawMins))
+      );
+    }
+  } catch (_) {}
 
   function setGemsGuardEnabled(enabled) {
     state.gemsGuardEnabled = Boolean(enabled);
-    tmSet(CFG.gemsGuardEnabledKey, state.gemsGuardEnabled ? '1' : '0');
-    if (state.gemsGuardEnabled && state.autoRunning) {
-      state.lastGemGainAt = now();
-    }
+    try { localStorage.setItem(CFG.gemsGuardEnabledKey, state.gemsGuardEnabled ? '1' : '0'); } catch (_) {}
+    if (state.gemsGuardEnabled && state.autoRunning) state.lastGemGainAt = now();
     state.calibrationMessage = state.gemsGuardEnabled
       ? `Pengaman Gems aktif (${state.gemsGuardMinutes} menit tanpa gems = Auto OFF).`
       : 'Pengaman Gems dimatikan (OFF).';
@@ -249,10 +226,8 @@
       Math.min(CFG.gemsGuardMaxMinutes, Math.floor(val))
     );
     state.gemsGuardMinutes = clamped;
-    tmSet(CFG.gemsGuardMinutesKey, clamped);
-    if (state.gemsGuardEnabled && state.autoRunning) {
-      state.lastGemGainAt = now();
-    }
+    try { localStorage.setItem(CFG.gemsGuardMinutesKey, String(clamped)); } catch (_) {}
+    if (state.gemsGuardEnabled && state.autoRunning) state.lastGemGainAt = now();
     state.calibrationMessage = `Durasi pengaman Gems diatur ke ${clamped} menit.`;
     updatePanel();
   }
@@ -399,19 +374,20 @@
     state.autoDispatching = true;
     try {
       if (typeof PointerEvent === 'function') {
-        target.dispatchEvent(new PointerEvent(down ? 'pointerdown' : 'pointerup', {
-          bubbles: true, cancelable: true, composed: true, pointerId: 71,
-          pointerType: 'mouse', isPrimary: true, clientX: x, clientY: y,
-          button: 0, buttons: down ? 1 : 0, pressure: down ? 0.5 : 0
-        }));
-      } else {
+        try {
+          target.dispatchEvent(new PointerEvent(down ? 'pointerdown' : 'pointerup', {
+            bubbles: true, cancelable: true, composed: true, pointerId: 71,
+            pointerType: 'mouse', isPrimary: true, clientX: x, clientY: y,
+            button: 0, buttons: down ? 1 : 0, pressure: down ? 0.5 : 0
+          }));
+        } catch (_) {}
+      }
+      try {
         target.dispatchEvent(new MouseEvent(down ? 'mousedown' : 'mouseup', {
           bubbles: true, cancelable: true, view: window, clientX: x, clientY: y,
           button: 0, buttons: down ? 1 : 0
         }));
-      }
-    } catch (_) {
-      return false;
+      } catch (_) {}
     } finally {
       state.autoDispatching = false;
     }
@@ -421,24 +397,46 @@
 
   function dispatchTapAt(point) {
     if (!point) return false;
-    const x = Math.max(1, Math.min(document.documentElement.clientWidth - 1, point.x));
-    const y = Math.max(1, Math.min(document.documentElement.clientHeight - 1, point.y));
-    const target = document.elementFromPoint(x, y);
-    if (!target || target === panel || panel.contains(target)) return false;
+    const vw = Math.max(1, document.documentElement.clientWidth || window.innerWidth || 1);
+    const vh = Math.max(1, document.documentElement.clientHeight || window.innerHeight || 1);
+    const x = Math.max(1, Math.min(vw - 1, point.x));
+    const y = Math.max(1, Math.min(vh - 1, point.y));
+    const stack = typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(x, y)
+      : [document.elementFromPoint(x, y)].filter(Boolean);
+    const target = stack.find(el => el && el !== panel && !panel.contains(el)) || document.body || document.documentElement;
+    if (!target) return false;
     state.autoDispatching = true;
+    let dispatched = false;
     try {
       const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
-      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, pressure: 0.5 }));
-      target.dispatchEvent(new MouseEvent('mousedown', opts));
-      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, buttons: 0, pressure: 0 }));
-      target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-      target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
+      if (typeof PointerEvent === 'function') {
+        try {
+          target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, pressure: 0.5 }));
+          dispatched = true;
+        } catch (_) {}
+      }
+      try {
+        target.dispatchEvent(new MouseEvent('mousedown', opts));
+        dispatched = true;
+      } catch (_) {}
+      if (typeof PointerEvent === 'function') {
+        try {
+          target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, buttons: 0, pressure: 0 }));
+          dispatched = true;
+        } catch (_) {}
+      }
+      try {
+        target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+        target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
+        dispatched = true;
+      } catch (_) {}
     } catch (_) {
       return false;
     } finally {
       state.autoDispatching = false;
     }
-    return true;
+    return dispatched;
   }
 
   function attemptAutoRelease() {
@@ -484,15 +482,21 @@
   function phaseSet(phase) {
     state.autoPhase = phase;
     state.autoPhaseStartedAt = now();
+    if (phase === 'casting_bait') {
+      state.baitTapAttempts = 0;
+      state.baitLastAttemptAt = 0;
+    }
     updatePanel();
   }
 
   function calibratedPoint(which) {
     const p = state.castPoints[which];
     if (!p) return null;
+    const vw = document.documentElement.clientWidth || window.innerWidth || 0;
+    const vh = document.documentElement.clientHeight || window.innerHeight || 0;
     return {
-      x: Math.round(p.x * document.documentElement.clientWidth),
-      y: Math.round(p.y * document.documentElement.clientHeight)
+      x: Math.round(p.x * vw),
+      y: Math.round(p.y * vh)
     };
   }
 
@@ -662,8 +666,17 @@
     const elapsed = t - state.autoPhaseStartedAt;
 
     if (state.autoPhase === 'casting_bait' && elapsed >= 120) {
-      if (!dispatchTapAt(calibratedPoint('bait'))) { stopAuto('bait_tap_failed'); return; }
-      phaseSet('casting_water');
+      if (t - state.baitLastAttemptAt < CFG.baitRetryDelayMs) return;
+      state.baitLastAttemptAt = t;
+      state.baitTapAttempts++;
+      const baitPt = calibratedPoint('bait');
+      if (baitPt && dispatchTapAt(baitPt)) {
+        phaseSet('casting_water');
+        return;
+      }
+      if (state.baitTapAttempts >= CFG.baitRetryMaxAttempts) {
+        stopAuto('bait_tap_failed');
+      }
       return;
     }
 
@@ -892,6 +905,8 @@
     state.autoRunning = true;
     state.autoRunStartedAt = t;
     state.lastGemGainAt = t;
+    state.baitTapAttempts = 0;
+    state.baitLastAttemptAt = 0;
     state.autoHeld = false;
     state.autoHoldStartedAt = null;
     state.autoLastSwitchAt = 0;
@@ -1353,7 +1368,9 @@
 
     let msg = state.calibrationMessage;
     if (!msg && state.autoRunning) {
-      msg = state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks “Tap to reel!”…'
+      msg = state.autoPhase === 'casting_bait' && state.baitTapAttempts > 0
+        ? `Mencoba ketuk umpan (${state.baitTapAttempts}/${CFG.baitRetryMaxAttempts})…`
+        : state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks “Tap to reel!”…'
         : state.autoPhase === 'post_catch_wait' ? 'Tangkapan selesai · menunggu area reel siap untuk siklus berikutnya…'
         : state.autoPhase === 'punching_door' ? 'Mengetuk Punch sebelum masuk door…'
         : state.autoPhase === 'tapping_door' ? 'Mengetuk Door untuk perpindahan world…'
