@@ -1,26 +1,29 @@
 // ==UserScript==
 // @name         Neotopia Fishing Auto V3.15.6 - Simple Neon Border
 // @namespace    neotopia-fishing-auto
-// @version      3.15.6
-// @description  Auto fishing loop with hold safety watchdog, 5-minute no-gems auto stop, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and thick black-blue-white neon border panel.
+// @version      3.15.7
+// @description  Auto fishing loop with hold safety watchdog, configurable no-gems auto stop, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and thick black-blue-white neon border panel.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
 // ==/UserScript==
 
 (() => {
   'use strict';
 
-  const PANEL_SCALE = 0.5;
-
   const existingPanel = document.getElementById('neotopia-fishing-auto-panel');
   if (existingPanel) existingPanel.remove();
 
   const CFG = {
-    version: '3.15.6',
+    version: '3.15.7',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
+    gemsGuardEnabledKey: 'nfa-gems-guard-enabled',
+    gemsGuardMinutesKey: 'nfa-gems-guard-minutes',
+    gemsGuardMinMinutes: 1,
+    gemsGuardMaxMinutes: 60,
     safetyWatchdogIntervalMs: 25,
     noGemsTimeoutMs: 5 * 60 * 1000,
     sampleIntervalMs: 60,
@@ -68,7 +71,7 @@
 
   const STOP_LABELS = {
     user_stop: 'dihentikan manual',
-    no_gems_timeout: 'tidak ada penambahan gems selama 5 menit',
+    no_gems_timeout: 'tidak ada penambahan gems sesuai durasi pengaman',
     reel_panel_missing: 'panel reel hilang',
     reel_panel_not_detected_after_bite_tap: 'panel reel tidak muncul setelah tap',
     bite_wait_timeout: 'timeout menunggu gigitan',
@@ -80,6 +83,32 @@
     door_points_missing: 'titik punch atau door belum dikalibrasi',
     input_target_unavailable: 'target input tidak tersedia'
   };
+
+  function tmGet(key, fallback) {
+    try {
+      if (typeof GM_getValue === 'function') {
+        const v = GM_getValue(key, undefined);
+        if (v !== undefined) return v;
+      }
+    } catch (_) {}
+    try {
+      const raw = localStorage.getItem(key);
+      return raw !== null ? raw : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function tmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, value);
+      }
+    } catch (_) {}
+    try {
+      localStorage.setItem(key, String(value));
+    } catch (_) {}
+  }
 
   const now = () => performance.now();
   const round = (n, d = 2) => Number.isFinite(n) ? Number(n.toFixed(d)) : null;
@@ -126,6 +155,8 @@
     autoRunStartedAt: null,
     autoActiveAccumMs: 0,
     lastGemGainAt: null,
+    gemsGuardEnabled: true,
+    gemsGuardMinutes: 5,
     trackTimer: null,
     reel: null,
     fishTrack: null,
@@ -164,6 +195,10 @@
     markersHidden: false
   };
 
+  function getGemsGuardTimeoutMs() {
+    return Math.max(1, state.gemsGuardMinutes) * 60 * 1000;
+  }
+
   function getAutoRuntimeMs(t = now()) {
     const currentRunMs = state.autoRunning && state.autoRunStartedAt != null
       ? Math.max(0, t - state.autoRunStartedAt)
@@ -184,6 +219,43 @@
     const rawCycles = Number(localStorage.getItem(CFG.doorCyclesStorageKey));
     if (Number.isFinite(rawCycles) && rawCycles >= 0) state.doorAfterCatches = Math.floor(rawCycles);
   } catch (_) {}
+
+  const savedGuardEnabled = tmGet(CFG.gemsGuardEnabledKey, '1');
+  state.gemsGuardEnabled = savedGuardEnabled === true || savedGuardEnabled === '1' || savedGuardEnabled === 'true';
+
+  const savedGuardMinutes = Number(tmGet(CFG.gemsGuardMinutesKey, 5));
+  if (Number.isFinite(savedGuardMinutes)) {
+    state.gemsGuardMinutes = Math.max(
+      CFG.gemsGuardMinMinutes,
+      Math.min(CFG.gemsGuardMaxMinutes, Math.floor(savedGuardMinutes))
+    );
+  }
+
+  function setGemsGuardEnabled(enabled) {
+    state.gemsGuardEnabled = Boolean(enabled);
+    tmSet(CFG.gemsGuardEnabledKey, state.gemsGuardEnabled ? '1' : '0');
+    if (state.gemsGuardEnabled && state.autoRunning) {
+      state.lastGemGainAt = now();
+    }
+    state.calibrationMessage = state.gemsGuardEnabled
+      ? `Pengaman Gems aktif (${state.gemsGuardMinutes} menit tanpa gems = Auto OFF).`
+      : 'Pengaman Gems dimatikan (OFF).';
+    updatePanel();
+  }
+
+  function setGemsGuardMinutes(val) {
+    const clamped = Math.max(
+      CFG.gemsGuardMinMinutes,
+      Math.min(CFG.gemsGuardMaxMinutes, Math.floor(val))
+    );
+    state.gemsGuardMinutes = clamped;
+    tmSet(CFG.gemsGuardMinutesKey, clamped);
+    if (state.gemsGuardEnabled && state.autoRunning) {
+      state.lastGemGainAt = now();
+    }
+    state.calibrationMessage = `Durasi pengaman Gems diatur ke ${clamped} menit.`;
+    updatePanel();
+  }
 
   function findReel() {
     const matches = [...document.querySelectorAll(CFG.reelSelector)].filter(visible);
@@ -384,9 +456,9 @@
   }
 
   function enforceNoGemsSafety(t = now()) {
-    if (!state.autoRunning) return;
+    if (!state.autoRunning || !state.gemsGuardEnabled) return;
     if (state.lastGemGainAt == null) state.lastGemGainAt = t;
-    if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
+    if (t - state.lastGemGainAt >= getGemsGuardTimeoutMs()) {
       stopAuto('no_gems_timeout');
     }
   }
@@ -580,10 +652,12 @@
   function processAutoPhases() {
     if (!state.autoRunning) return;
     const t = now();
-    if (state.lastGemGainAt == null) state.lastGemGainAt = t;
-    if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
-      stopAuto('no_gems_timeout');
-      return;
+    if (state.gemsGuardEnabled) {
+      if (state.lastGemGainAt == null) state.lastGemGainAt = t;
+      if (t - state.lastGemGainAt >= getGemsGuardTimeoutMs()) {
+        stopAuto('no_gems_timeout');
+        return;
+      }
     }
     const elapsed = t - state.autoPhaseStartedAt;
 
@@ -940,21 +1014,11 @@
       inherits: false;
     }
     @keyframes nfaNeonSpin {
-      0% {
-        --nfa-angle: 0deg;
-      }
-      24% {
-        --nfa-angle: 112deg;
-      }
-      51% {
-        --nfa-angle: 198deg;
-      }
-      76% {
-        --nfa-angle: 289deg;
-      }
-      100% {
-        --nfa-angle: 360deg;
-      }
+      0% { --nfa-angle: 0deg; }
+      24% { --nfa-angle: 112deg; }
+      51% { --nfa-angle: 198deg; }
+      76% { --nfa-angle: 289deg; }
+      100% { --nfa-angle: 360deg; }
     }
     @keyframes nfaNeonRhythm {
       0%, 100% {
@@ -984,8 +1048,6 @@
       border-radius: 12px;
       border: 3.5px solid transparent;
       box-shadow: 0 8px 26px rgba(0, 0, 0, 0.92);
-      transform: scale(${PANEL_SCALE});
-      transform-origin: top left;
       animation: nfaNeonRhythm 3.4s ease-in-out infinite;
     }
     #neotopia-fishing-auto-panel::before {
@@ -1069,6 +1131,12 @@
       <button data-act="autoToggle" style="width:100%;border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
     </div>
 
+    <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr auto auto;gap:5px;margin-bottom:7px">
+      <button id="nfa-gems-guard-btn" data-act="gemsGuardToggle" style="border:1px solid #2563eb;border-radius:7px;padding:8px 8px;background:#0c1324;color:#ffffff;font-weight:700;font-size:12px;text-align:left">Guard: ON 5m</button>
+      <button data-act="gemsGuardMinus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">−</button>
+      <button data-act="gemsGuardPlus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">+</button>
+    </div>
+
     <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;margin-bottom:5px">
       <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Umpan</button>
       <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Air</button>
@@ -1137,6 +1205,9 @@
     b.addEventListener('click', () => {
       const act = b.dataset.act;
       if (act === 'autoToggle') toggleAuto();
+      if (act === 'gemsGuardToggle') setGemsGuardEnabled(!state.gemsGuardEnabled);
+      if (act === 'gemsGuardMinus') setGemsGuardMinutes(state.gemsGuardMinutes - 1);
+      if (act === 'gemsGuardPlus') setGemsGuardMinutes(state.gemsGuardMinutes + 1);
       if (act === 'calBait') {
         state.calibrationMode = 'bait';
         state.calibrationMessage = 'Ketuk posisi ikon umpan di dalam game.';
@@ -1201,11 +1272,8 @@
   });
   dragHandle.addEventListener('pointermove', e => {
     if (!panelDrag || e.pointerId !== panelDrag.pointerId) return;
-    const rect = panel.getBoundingClientRect();
-    const scaledW = rect.width || (panel.offsetWidth * PANEL_SCALE);
-    const scaledH = rect.height || (panel.offsetHeight * PANEL_SCALE);
-    const maxLeft = Math.max(0, document.documentElement.clientWidth - scaledW);
-    const maxTop = Math.max(0, document.documentElement.clientHeight - scaledH);
+    const maxLeft = Math.max(0, document.documentElement.clientWidth - panel.offsetWidth);
+    const maxTop = Math.max(0, document.documentElement.clientHeight - panel.offsetHeight);
     const left = Math.min(maxLeft, Math.max(0, e.clientX - panelDrag.offsetX));
     const top = Math.min(maxTop, Math.max(0, e.clientY - panelDrag.offsetY));
     panel.style.left = `${left}px`;
@@ -1235,6 +1303,16 @@
       btn.style.borderColor = state.autoRunning ? '#ffffff' : '#60a5fa';
       btn.style.color = '#ffffff';
     });
+
+    const guardBtn = panel.querySelector('#nfa-gems-guard-btn');
+    if (guardBtn) {
+      guardBtn.textContent = state.gemsGuardEnabled
+        ? `Guard: ON ${state.gemsGuardMinutes}m`
+        : `Guard: OFF ${state.gemsGuardMinutes}m`;
+      guardBtn.style.background = state.gemsGuardEnabled ? '#0f1f3d' : '#0c1324';
+      guardBtn.style.borderColor = state.gemsGuardEnabled ? '#60a5fa' : '#334155';
+      guardBtn.style.color = state.gemsGuardEnabled ? '#ffffff' : '#94a3b8';
+    }
 
     const totalGemsText = `${formatNum(state.totalGems)} Gems`;
     const runtimeText = formatRuntime(getAutoRuntimeMs(t));
@@ -1283,7 +1361,9 @@
         : '';
     }
     if (!msg && !state.autoRunning && state.stopReason) {
-      msg = `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}`;
+      msg = state.stopReason === 'no_gems_timeout'
+        ? `Auto berhenti: tidak ada penambahan gems selama ${state.gemsGuardMinutes} menit`
+        : `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}`;
     }
     panel.querySelector('#nfa-message').textContent = msg;
 
