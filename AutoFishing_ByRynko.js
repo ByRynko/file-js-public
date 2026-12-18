@@ -11,6 +11,8 @@
 (() => {
   'use strict';
 
+  const PANEL_SCALE = 0.5;
+
   const existingPanel = document.getElementById('neotopia-fishing-auto-panel');
   if (existingPanel) existingPanel.remove();
 
@@ -982,6 +984,8 @@
       border-radius: 12px;
       border: 3.5px solid transparent;
       box-shadow: 0 8px 26px rgba(0, 0, 0, 0.92);
+      transform: scale(${PANEL_SCALE});
+      transform-origin: top left;
       animation: nfaNeonRhythm 3.4s ease-in-out infinite;
     }
     #neotopia-fishing-auto-panel::before {
@@ -1197,8 +1201,11 @@
   });
   dragHandle.addEventListener('pointermove', e => {
     if (!panelDrag || e.pointerId !== panelDrag.pointerId) return;
-    const maxLeft = Math.max(0, document.documentElement.clientWidth - panel.offsetWidth);
-    const maxTop = Math.max(0, document.documentElement.clientHeight - panel.offsetHeight);
+    const rect = panel.getBoundingClientRect();
+    const scaledW = rect.width || (panel.offsetWidth * PANEL_SCALE);
+    const scaledH = rect.height || (panel.offsetHeight * PANEL_SCALE);
+    const maxLeft = Math.max(0, document.documentElement.clientWidth - scaledW);
+    const maxTop = Math.max(0, document.documentElement.clientHeight - scaledH);
     const left = Math.min(maxLeft, Math.max(0, e.clientX - panelDrag.offsetX));
     const top = Math.min(maxTop, Math.max(0, e.clientY - panelDrag.offsetY));
     panel.style.left = `${left}px`;
