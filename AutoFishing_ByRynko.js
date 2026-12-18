@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.7 - Simple Neon Border
+// @name         Neotopia Fishing Auto V3.15.7 - Tampermonkey Manual Toggle
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7
-// @description  Auto fishing locked loop with hold safety watchdog, toggleable 10-minute no-gems security with countdown button, 2-minute stall recast, and self-healing cycle recovery.
+// @version      3.15.7-tm.1
+// @description  Auto fishing locked/manual-toggle loop for Tampermonkey with hold safety watchdog, toggleable 10-minute no-gems security, 2-minute stall recast, and self-healing cycle recovery.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -14,8 +14,11 @@
   const existingPanel = document.getElementById('neotopia-fishing-auto-panel');
   if (existingPanel) existingPanel.remove();
 
+  const existingStyle = document.getElementById('neotopia-fishing-auto-style');
+  if (existingStyle) existingStyle.remove();
+
   const CFG = {
-    version: '3.15.7',
+    version: '3.15.7-TM',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
@@ -69,6 +72,7 @@
 
   const STOP_LABELS = {
     no_gems_timeout: 'keamanan aktif: tidak ada penambahan gems selama 10 menit',
+    manual_stop: 'dihentikan manual oleh pengguna',
     water_tap_failed: 'gagal mengetuk area air (pemulihan otomatis)',
     bite_tap_failed: 'gagal mengetuk prompt gigitan (pemulihan otomatis)'
   };
@@ -951,8 +955,12 @@
     phaseSet('casting_bait');
   }
 
-  function stopAuto(reason = 'no_gems_timeout') {
-    if (reason !== 'no_gems_timeout' || !state.securityEnabled) {
+  function stopAuto(reason = 'manual_stop') {
+    if (reason !== 'no_gems_timeout' && reason !== 'manual_stop' && !state.securityEnabled) {
+      recoverToCast(reason);
+      return;
+    }
+    if (reason === 'no_gems_timeout' && !state.securityEnabled) {
       recoverToCast(reason);
       return;
     }
@@ -965,17 +973,19 @@
     if (state.autoHeld) attemptAutoRelease();
     clearInterval(state.trackTimer);
     state.trackTimer = null;
+    resetCycleTracking();
     state.autoWaitFrames = 0;
     state.autoLastDirection = 'unknown';
     state.autoPhase = 'off';
     state.autoBiteTapped = false;
     state.doorSequenceAttempts = 0;
+    state.doorLastSequenceAt = 0;
     state.worldWaitStartedAt = 0;
     state.worldQuietSince = null;
-    state.reel = null;
-    state.fishTrack = null;
-    state.boxTrack = null;
     state.stopReason = reason;
+    if (reason === 'manual_stop') {
+      state.calibrationMessage = 'Auto dimatikan manual. Tekan Start Auto untuk melanjutkan.';
+    }
     updatePanel();
   }
 
@@ -1048,6 +1058,7 @@
   document.addEventListener('pointerdown', onPointerDown, true);
 
   const styleEl = document.createElement('style');
+  styleEl.id = 'neotopia-fishing-auto-style';
   styleEl.textContent = `
     @property --nfa-angle {
       syntax: '<angle>';
@@ -1174,7 +1185,7 @@
     </div>
 
     <div id="nfa-message" class="nfa-full-body" style="margin-top:5px;font-size:11px;font-weight:700;color:#60a5fa"></div>
-    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#94a3b8">Mode terkunci: hanya keamanan 10m yang dapat mematikan auto.</div>
+    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#94a3b8">Toggle manual aktif: Start/Stop Auto aman tanpa merusak loop.</div>
   `;
 
   const DOOR_PRESETS = [0, 3, 5, 8, 10, 15];
@@ -1215,7 +1226,7 @@
       const act = b.dataset.act;
       if (act === 'autoToggle') {
         if (!state.autoRunning) startAuto();
-        else state.calibrationMessage = 'Auto terkunci aktif (hanya keamanan 10m yang dapat mematikan).';
+        else stopAuto('manual_stop');
         updatePanel();
       }
       if (act === 'securityToggle') toggleSecurity();
@@ -1303,15 +1314,15 @@
     panel.classList.toggle('nfa-neon-active', state.autoRunning);
 
     const badge = panel.querySelector('#nfa-badge');
-    badge.textContent = state.autoRunning ? 'LOCKED' : 'OFF';
+    badge.textContent = state.autoRunning ? 'ON' : 'OFF';
     badge.style.background = state.autoRunning ? '#1d4ed8' : '#090c14';
     badge.style.color = '#ffffff';
     badge.style.borderColor = state.autoRunning ? '#ffffff' : '#1e3a8a';
 
     panel.querySelectorAll('[data-act="autoToggle"]').forEach(btn => {
-      btn.textContent = state.autoRunning ? 'Auto Locked' : 'Start Auto';
-      btn.style.background = state.autoRunning ? '#0f172a' : '#1d4ed8';
-      btn.style.borderColor = state.autoRunning ? '#60a5fa' : '#60a5fa';
+      btn.textContent = state.autoRunning ? 'Stop Auto' : 'Start Auto';
+      btn.style.background = state.autoRunning ? '#7f1d1d' : '#1d4ed8';
+      btn.style.borderColor = state.autoRunning ? '#f87171' : '#60a5fa';
       btn.style.color = '#ffffff';
     });
 
@@ -1384,12 +1395,23 @@
   applyMinimizeView();
   updatePanel();
 
-  setInterval(enforceHoldSafety, CFG.safetyWatchdogIntervalMs);
-  setInterval(() => {
+  const watchdogTimer = setInterval(enforceHoldSafety, CFG.safetyWatchdogIntervalMs);
+  const loopTimer = setInterval(() => {
     const t = now();
     enforceNoGemsSafety(t);
     processAutoPhases();
     updatePanel();
   }, 100);
-  setInterval(scanCatch, CFG.catchScanIntervalMs);
+  const catchTimer = setInterval(scanCatch, CFG.catchScanIntervalMs);
+
+  const cleanup = () => {
+    stopAuto('manual_stop');
+    clearInterval(watchdogTimer);
+    clearInterval(loopTimer);
+    clearInterval(catchTimer);
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    window.removeEventListener('resize', renderCalibrationMarkers);
+  };
+  window.addEventListener('pagehide', cleanup, { once: true });
+  window.addEventListener('beforeunload', cleanup, { once: true });
 })();
