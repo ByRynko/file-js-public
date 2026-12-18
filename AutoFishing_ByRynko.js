@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.6 - Simple Neon Border
+// @name         Neotopia Fishing Auto V3.15.7 - Simple Neon Border
 // @namespace    neotopia-fishing-auto
-// @version      3.16.0
-// @description  Auto fishing loop with hold safety watchdog, configurable no-gems auto stop, session gems accumulator, punch-then-door world loop, active auto runtime, toggle button, and thick black-blue-white neon border panel.
+// @version      3.15.7
+// @description  Auto fishing locked loop with hold safety watchdog, toggleable 10-minute no-gems security with countdown button, 2-minute stall recast, and self-healing cycle recovery.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -15,18 +15,14 @@
   if (existingPanel) existingPanel.remove();
 
   const CFG = {
-    version: '3.16.0',
+    version: '3.15.7',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
-    gemsGuardEnabledKey: 'nfa-gems-guard-enabled',
-    gemsGuardMinutesKey: 'nfa-gems-guard-minutes',
-    gemsGuardMinMinutes: 1,
-    gemsGuardMaxMinutes: 60,
-    baitRetryMaxAttempts: 6,
-    baitRetryDelayMs: 350,
+    securityEnabledKey: 'nfa-security-enabled',
     safetyWatchdogIntervalMs: 25,
-    noGemsTimeoutMs: 5 * 60 * 1000,
+    noGemsTimeoutMs: 10 * 60 * 1000,
+    stallRecastTimeoutMs: 2 * 60 * 1000,
     sampleIntervalMs: 60,
     castTapGapMs: 450,
     doorTapGapMs: 450,
@@ -64,6 +60,7 @@
     continuityRadius: 95,
     maxTrackGapMs: 650,
     progressStaleMs: 1500,
+    reelStuckRecastMs: 35000,
     velocityAlpha: 0.35,
     catchScanIntervalMs: 250,
     catchEndGapMs: 1200,
@@ -71,18 +68,9 @@
   };
 
   const STOP_LABELS = {
-    user_stop: 'dihentikan manual',
-    no_gems_timeout: 'tidak ada penambahan gems sesuai durasi pengaman',
-    reel_panel_missing: 'panel reel hilang',
-    reel_panel_not_detected_after_bite_tap: 'panel reel tidak muncul setelah tap',
-    bite_wait_timeout: 'timeout menunggu gigitan',
-    bait_tap_failed: 'gagal mengetuk umpan',
-    water_tap_failed: 'gagal mengetuk area air',
-    bite_tap_failed: 'gagal mengetuk prompt gigitan',
-    punch_tap_failed: 'gagal mengetuk punch',
-    door_tap_failed: 'gagal mengetuk door',
-    door_points_missing: 'titik punch atau door belum dikalibrasi',
-    input_target_unavailable: 'target input tidak tersedia'
+    no_gems_timeout: 'keamanan aktif: tidak ada penambahan gems selama 10 menit',
+    water_tap_failed: 'gagal mengetuk area air (pemulihan otomatis)',
+    bite_tap_failed: 'gagal mengetuk prompt gigitan (pemulihan otomatis)'
   };
 
   const now = () => performance.now();
@@ -99,6 +87,12 @@
     const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
     const s = String(totalSec % 60).padStart(2, '0');
     return `${h}:${m}:${s}`;
+  };
+  const formatCountdown = ms => {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const m = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const s = String(totalSec % 60).padStart(2, '0');
+    return `${m}:${s}`;
   };
   const rectOf = el => {
     const r = el.getBoundingClientRect();
@@ -129,11 +123,13 @@
     autoRunning: false,
     autoRunStartedAt: null,
     autoActiveAccumMs: 0,
+    securityEnabled: true,
     lastGemGainAt: null,
-    gemsGuardEnabled: true,
-    gemsGuardMinutes: 5,
-    baitTapAttempts: 0,
-    baitLastAttemptAt: 0,
+    lastCycleActivityAt: null,
+    lastReelProgressMoveAt: null,
+    lastObservedProgress: null,
+    recoveryCount: 0,
+    dispatchRetryCount: 0,
     trackTimer: null,
     reel: null,
     fishTrack: null,
@@ -149,10 +145,10 @@
     autoDispatching: false,
     autoPointerTarget: null,
     autoSawPositiveProgress: false,
+    autoBiteTapped: false,
     autoReelAbsentSince: null,
     autoPhase: 'off',
     autoPhaseStartedAt: 0,
-    autoBiteTapped: false,
     doorAfterCatches: 5,
     catchesSinceDoor: 0,
     doorSequenceAttempts: 0,
@@ -172,15 +168,21 @@
     markersHidden: false
   };
 
-  function getGemsGuardTimeoutMs() {
-    return Math.max(1, state.gemsGuardMinutes) * 60 * 1000;
-  }
-
   function getAutoRuntimeMs(t = now()) {
     const currentRunMs = state.autoRunning && state.autoRunStartedAt != null
       ? Math.max(0, t - state.autoRunStartedAt)
       : 0;
     return state.autoActiveAccumMs + currentRunMs;
+  }
+
+  function getSecurityRemainingMs(t = now()) {
+    if (!state.securityEnabled || !state.autoRunning) return CFG.noGemsTimeoutMs;
+    const anchor = state.lastGemGainAt ?? t;
+    return Math.max(0, CFG.noGemsTimeoutMs - (t - anchor));
+  }
+
+  function markCycleActivity(t = now()) {
+    state.lastCycleActivityAt = t;
   }
 
   try {
@@ -197,40 +199,10 @@
     if (Number.isFinite(rawCycles) && rawCycles >= 0) state.doorAfterCatches = Math.floor(rawCycles);
   } catch (_) {}
   try {
-    const rawGuard = localStorage.getItem(CFG.gemsGuardEnabledKey);
-    if (rawGuard !== null) state.gemsGuardEnabled = rawGuard === '1' || rawGuard === 'true';
+    const rawSec = localStorage.getItem(CFG.securityEnabledKey);
+    if (rawSec === '0') state.securityEnabled = false;
+    else if (rawSec === '1') state.securityEnabled = true;
   } catch (_) {}
-  try {
-    const rawMins = Number(localStorage.getItem(CFG.gemsGuardMinutesKey));
-    if (Number.isFinite(rawMins)) {
-      state.gemsGuardMinutes = Math.max(
-        CFG.gemsGuardMinMinutes,
-        Math.min(CFG.gemsGuardMaxMinutes, Math.floor(rawMins))
-      );
-    }
-  } catch (_) {}
-
-  function setGemsGuardEnabled(enabled) {
-    state.gemsGuardEnabled = Boolean(enabled);
-    try { localStorage.setItem(CFG.gemsGuardEnabledKey, state.gemsGuardEnabled ? '1' : '0'); } catch (_) {}
-    if (state.gemsGuardEnabled && state.autoRunning) state.lastGemGainAt = now();
-    state.calibrationMessage = state.gemsGuardEnabled
-      ? `Pengaman Gems aktif (${state.gemsGuardMinutes} menit tanpa gems = Auto OFF).`
-      : 'Pengaman Gems dimatikan (OFF).';
-    updatePanel();
-  }
-
-  function setGemsGuardMinutes(val) {
-    const clamped = Math.max(
-      CFG.gemsGuardMinMinutes,
-      Math.min(CFG.gemsGuardMaxMinutes, Math.floor(val))
-    );
-    state.gemsGuardMinutes = clamped;
-    try { localStorage.setItem(CFG.gemsGuardMinutesKey, String(clamped)); } catch (_) {}
-    if (state.gemsGuardEnabled && state.autoRunning) state.lastGemGainAt = now();
-    state.calibrationMessage = `Durasi pengaman Gems diatur ke ${clamped} menit.`;
-    updatePanel();
-  }
 
   function findReel() {
     const matches = [...document.querySelectorAll(CFG.reelSelector)].filter(visible);
@@ -362,32 +334,31 @@
   }
 
   function dispatchPointer(down) {
-    const reel = state.reel;
+    const reel = state.reel || findReel();
     if (down && (!reel || !reel.isConnected)) return false;
     const priorTarget = state.autoPointerTarget;
     const r = reel?.isConnected ? reel.getBoundingClientRect() : (priorTarget?.isConnected ? priorTarget.getBoundingClientRect() : null);
     if (!r) return false;
     const x = Math.max(r.left + 3, Math.min(r.right - 3, r.left + r.width * 0.5));
     const y = Math.max(r.top + 3, Math.min(r.bottom - 3, r.top + r.height * 0.5));
-    const target = down ? (document.elementFromPoint(x, y) || reel) : (priorTarget || reel);
+    const target = down ? (document.elementFromPoint(x, y) || reel) : (priorTarget || reel || document.body);
     if (!target || target === panel || panel.contains(target)) return false;
     state.autoDispatching = true;
     try {
       if (typeof PointerEvent === 'function') {
-        try {
-          target.dispatchEvent(new PointerEvent(down ? 'pointerdown' : 'pointerup', {
-            bubbles: true, cancelable: true, composed: true, pointerId: 71,
-            pointerType: 'mouse', isPrimary: true, clientX: x, clientY: y,
-            button: 0, buttons: down ? 1 : 0, pressure: down ? 0.5 : 0
-          }));
-        } catch (_) {}
-      }
-      try {
+        target.dispatchEvent(new PointerEvent(down ? 'pointerdown' : 'pointerup', {
+          bubbles: true, cancelable: true, composed: true, pointerId: 71,
+          pointerType: 'mouse', isPrimary: true, clientX: x, clientY: y,
+          button: 0, buttons: down ? 1 : 0, pressure: down ? 0.5 : 0
+        }));
+      } else {
         target.dispatchEvent(new MouseEvent(down ? 'mousedown' : 'mouseup', {
           bubbles: true, cancelable: true, view: window, clientX: x, clientY: y,
           button: 0, buttons: down ? 1 : 0
         }));
-      } catch (_) {}
+      }
+    } catch (_) {
+      return false;
     } finally {
       state.autoDispatching = false;
     }
@@ -397,55 +368,36 @@
 
   function dispatchTapAt(point) {
     if (!point) return false;
-    const vw = Math.max(1, document.documentElement.clientWidth || window.innerWidth || 1);
-    const vh = Math.max(1, document.documentElement.clientHeight || window.innerHeight || 1);
+    const vw = Math.max(1, document.documentElement.clientWidth);
+    const vh = Math.max(1, document.documentElement.clientHeight);
     const x = Math.max(1, Math.min(vw - 1, point.x));
     const y = Math.max(1, Math.min(vh - 1, point.y));
-    const stack = typeof document.elementsFromPoint === 'function'
-      ? document.elementsFromPoint(x, y)
-      : [document.elementFromPoint(x, y)].filter(Boolean);
-    const target = stack.find(el => el && el !== panel && !panel.contains(el)) || document.body || document.documentElement;
-    if (!target) return false;
+    const target = document.elementFromPoint(x, y);
+    if (!target || target === panel || panel.contains(target)) return false;
     state.autoDispatching = true;
-    let dispatched = false;
     try {
       const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
-      if (typeof PointerEvent === 'function') {
-        try {
-          target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, pressure: 0.5 }));
-          dispatched = true;
-        } catch (_) {}
-      }
-      try {
-        target.dispatchEvent(new MouseEvent('mousedown', opts));
-        dispatched = true;
-      } catch (_) {}
-      if (typeof PointerEvent === 'function') {
-        try {
-          target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, buttons: 0, pressure: 0 }));
-          dispatched = true;
-        } catch (_) {}
-      }
-      try {
-        target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-        target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
-        dispatched = true;
-      } catch (_) {}
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, pressure: 0.5 }));
+      target.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 72, pointerType: 'mouse', isPrimary: true, buttons: 0, pressure: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+      target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
     } catch (_) {
       return false;
     } finally {
       state.autoDispatching = false;
     }
-    return dispatched;
+    return true;
   }
 
   function attemptAutoRelease() {
     if (!state.autoHeld) return true;
-    if (!dispatchPointer(false)) return false;
+    const ok = dispatchPointer(false);
     state.autoHeld = false;
     state.autoHoldStartedAt = null;
+    state.autoPointerTarget = null;
     state.autoLastSwitchAt = now();
-    return true;
+    return ok;
   }
 
   function enforceHoldSafety() {
@@ -454,9 +406,9 @@
   }
 
   function enforceNoGemsSafety(t = now()) {
-    if (!state.autoRunning || !state.gemsGuardEnabled) return;
+    if (!state.autoRunning || !state.securityEnabled) return;
     if (state.lastGemGainAt == null) state.lastGemGainAt = t;
-    if (t - state.lastGemGainAt >= getGemsGuardTimeoutMs()) {
+    if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
       stopAuto('no_gems_timeout');
     }
   }
@@ -467,12 +419,14 @@
     if (!force && t - state.autoLastSwitchAt < CFG.autoMinSwitchMs) return;
     if (hold) {
       if (!dispatchPointer(true)) {
-        stopAuto('input_target_unavailable');
+        state.autoHeld = false;
+        state.autoHoldStartedAt = null;
         return;
       }
       state.autoHeld = true;
       state.autoHoldStartedAt = t;
       state.autoLastSwitchAt = t;
+      markCycleActivity(t);
       updatePanel();
     } else {
       attemptAutoRelease();
@@ -480,24 +434,67 @@
   }
 
   function phaseSet(phase) {
+    const t = now();
     state.autoPhase = phase;
-    state.autoPhaseStartedAt = now();
-    if (phase === 'casting_bait') {
-      state.baitTapAttempts = 0;
-      state.baitLastAttemptAt = 0;
-    }
+    state.autoPhaseStartedAt = t;
+    markCycleActivity(t);
     updatePanel();
   }
 
   function calibratedPoint(which) {
     const p = state.castPoints[which];
     if (!p) return null;
-    const vw = document.documentElement.clientWidth || window.innerWidth || 0;
-    const vh = document.documentElement.clientHeight || window.innerHeight || 0;
     return {
-      x: Math.round(p.x * vw),
-      y: Math.round(p.y * vh)
+      x: Math.round(p.x * document.documentElement.clientWidth),
+      y: Math.round(p.y * document.documentElement.clientHeight)
     };
+  }
+
+  function fallbackCastPoint(which) {
+    const w = Math.max(1, document.documentElement.clientWidth);
+    const h = Math.max(1, document.documentElement.clientHeight);
+    if (which === 'bait') return { x: Math.round(w * 0.85), y: Math.round(h * 0.82) };
+    if (which === 'water') return { x: Math.round(w * 0.5), y: Math.round(h * 0.55) };
+    return null;
+  }
+
+  function resetCycleTracking() {
+    state.autoSawPositiveProgress = false;
+    state.autoBiteTapped = false;
+    state.autoWaitFrames = 0;
+    state.autoLastDirection = 'unknown';
+    state.lastProgress = null;
+    state.lastProgressAt = null;
+    state.lastObservedProgress = null;
+    state.lastReelProgressMoveAt = null;
+    state.autoReelAbsentSince = null;
+    state.reel = null;
+    state.fishTrack = null;
+    state.boxTrack = null;
+    state.motionVelocityHistory = [];
+  }
+
+  function recoverToCast(reason, t = now()) {
+    if (!state.autoRunning) return;
+    if (state.autoHeld) attemptAutoRelease();
+    state.recoveryCount++;
+    state.dispatchRetryCount = 0;
+    state.doorSequenceAttempts = 0;
+    state.doorLastSequenceAt = 0;
+    state.worldWaitStartedAt = 0;
+    state.worldQuietSince = null;
+    resetCycleTracking();
+    state.calibrationMessage = `Pemulihan otomatis (${reason}) → kembali ke cast.`;
+    phaseSet('casting_bait');
+    markCycleActivity(t);
+  }
+
+  function enforceStallRecastSafety(t = now()) {
+    if (!state.autoRunning) return;
+    if (state.lastCycleActivityAt == null) state.lastCycleActivityAt = t;
+    if (t - state.lastCycleActivityAt >= CFG.stallRecastTimeoutMs) {
+      recoverToCast('stall_2m', t);
+    }
   }
 
   function findBitePrompt() {
@@ -602,6 +599,7 @@
         state.catchesSinceDoor++;
         state.totalGems += gems;
         state.lastGemGainAt = t;
+        markCycleActivity(t);
         updatePanel();
       }
     } else if (state.catchActive && t - state.catchLastReadableAt > CFG.catchEndGapMs) {
@@ -643,45 +641,39 @@
     return quietEnough || timedOut;
   }
 
-  function resetCycleTracking() {
-    state.autoSawPositiveProgress = false;
-    state.autoBiteTapped = false;
-    state.autoWaitFrames = 0;
-    state.autoLastDirection = 'unknown';
-    state.lastProgress = null;
-    state.lastProgressAt = null;
-    state.autoReelAbsentSince = null;
-  }
-
   function processAutoPhases() {
     if (!state.autoRunning) return;
     const t = now();
-    if (state.gemsGuardEnabled) {
-      if (state.lastGemGainAt == null) state.lastGemGainAt = t;
-      if (t - state.lastGemGainAt >= getGemsGuardTimeoutMs()) {
-        stopAuto('no_gems_timeout');
-        return;
-      }
-    }
+    enforceNoGemsSafety(t);
+    if (!state.autoRunning) return;
+    enforceStallRecastSafety(t);
+    if (!state.autoRunning) return;
+
     const elapsed = t - state.autoPhaseStartedAt;
 
     if (state.autoPhase === 'casting_bait' && elapsed >= 120) {
-      if (t - state.baitLastAttemptAt < CFG.baitRetryDelayMs) return;
-      state.baitLastAttemptAt = t;
-      state.baitTapAttempts++;
-      const baitPt = calibratedPoint('bait');
-      if (baitPt && dispatchTapAt(baitPt)) {
-        phaseSet('casting_water');
+      const pt = calibratedPoint('bait') || fallbackCastPoint('bait');
+      if (!dispatchTapAt(pt)) {
+        state.dispatchRetryCount++;
+        if (state.dispatchRetryCount >= 4) {
+          state.autoPhaseStartedAt = t + 1200;
+          state.dispatchRetryCount = 0;
+        }
         return;
       }
-      if (state.baitTapAttempts >= CFG.baitRetryMaxAttempts) {
-        stopAuto('bait_tap_failed');
-      }
+      state.dispatchRetryCount = 0;
+      phaseSet('casting_water');
       return;
     }
 
     if (state.autoPhase === 'casting_water' && elapsed >= CFG.castTapGapMs) {
-      if (!dispatchTapAt(calibratedPoint('water'))) { stopAuto('water_tap_failed'); return; }
+      const pt = calibratedPoint('water') || fallbackCastPoint('water');
+      if (!dispatchTapAt(pt)) {
+        state.dispatchRetryCount++;
+        if (state.dispatchRetryCount >= 4) recoverToCast('water_tap_failed', t);
+        return;
+      }
+      state.dispatchRetryCount = 0;
       phaseSet('waiting_bite');
       return;
     }
@@ -689,11 +681,13 @@
     if (state.autoPhase === 'post_catch_wait') {
       const absentLongEnough = state.autoReelAbsentSince != null &&
         t - state.autoReelAbsentSince >= CFG.reelAbsentConfirmMs;
-      if (elapsed >= CFG.postCatchDelayMs && absentLongEnough && !state.reel && !findReel()) {
+      if ((elapsed >= CFG.postCatchDelayMs && absentLongEnough && !state.reel && !findReel()) || elapsed >= 12000) {
         resetCycleTracking();
         if (state.doorAfterCatches > 0 && state.catchesSinceDoor >= state.doorAfterCatches) {
           if (!state.castPoints.punch || !state.castPoints.door) {
-            stopAuto('door_points_missing');
+            state.catchesSinceDoor = 0;
+            state.calibrationMessage = 'Punch/Door belum dikalibrasi → lanjut cast.';
+            phaseSet('casting_bait');
             return;
           }
           state.doorSequenceAttempts = 0;
@@ -708,13 +702,16 @@
 
     if (state.autoPhase === 'punching_door' && elapsed >= 120) {
       if (!state.castPoints.punch || !state.castPoints.door) {
-        stopAuto('door_points_missing');
+        state.catchesSinceDoor = 0;
+        phaseSet('casting_bait');
         return;
       }
       if (!dispatchTapAt(calibratedPoint('punch'))) {
-        stopAuto('punch_tap_failed');
+        state.dispatchRetryCount++;
+        if (state.dispatchRetryCount >= 4) recoverToCast('punch_tap_failed', t);
         return;
       }
+      state.dispatchRetryCount = 0;
       state.doorSequenceAttempts++;
       state.doorLastSequenceAt = t;
       phaseSet('tapping_door');
@@ -723,13 +720,16 @@
 
     if (state.autoPhase === 'tapping_door' && elapsed >= CFG.doorTapGapMs) {
       if (!state.castPoints.door) {
-        stopAuto('door_points_missing');
+        state.catchesSinceDoor = 0;
+        phaseSet('casting_bait');
         return;
       }
       if (!dispatchTapAt(calibratedPoint('door'))) {
-        stopAuto('door_tap_failed');
+        state.dispatchRetryCount++;
+        if (state.dispatchRetryCount >= 4) recoverToCast('door_tap_failed', t);
         return;
       }
+      state.dispatchRetryCount = 0;
       state.worldWaitStartedAt = t;
       state.worldQuietSince = null;
       phaseSet('waiting_world_ready');
@@ -751,6 +751,10 @@
           state.doorSequenceAttempts < CFG.doorMaxTapAttempts &&
           (t - state.doorLastSequenceAt >= CFG.doorRetryWaitMs)) {
         phaseSet('punching_door');
+        return;
+      }
+      if (t - state.worldWaitStartedAt >= CFG.worldReadyTimeoutMs + 6000) {
+        recoverToCast('world_timeout', t);
       }
       return;
     }
@@ -758,16 +762,23 @@
     if (state.autoPhase === 'waiting_bite') {
       const prompt = findBitePrompt();
       if (prompt && !state.autoBiteTapped) {
-        if (!dispatchTapAt({ x: prompt.x, y: prompt.y })) { stopAuto('bite_tap_failed'); return; }
+        if (!dispatchTapAt({ x: prompt.x, y: prompt.y })) {
+          state.dispatchRetryCount++;
+          if (state.dispatchRetryCount >= 4) recoverToCast('bite_tap_failed', t);
+          return;
+        }
+        state.dispatchRetryCount = 0;
         state.autoBiteTapped = true;
         phaseSet('await_reel');
         return;
       }
-      if (elapsed > CFG.biteWaitTimeoutMs) { stopAuto('bite_wait_timeout'); return; }
+      if (elapsed > CFG.biteWaitTimeoutMs) {
+        recoverToCast('bite_wait_timeout', t);
+      }
     }
 
     if (state.autoPhase === 'await_reel' && elapsed > CFG.reelEntryTimeoutMs) {
-      stopAuto('reel_panel_not_detected_after_bite_tap');
+      recoverToCast('reel_not_detected', t);
     }
   }
 
@@ -784,17 +795,24 @@
 
   function autoControllerStep(f) {
     if (!state.autoRunning || state.autoPhase !== 'reel') return;
+    const t = now();
     if (!state.reel || !state.reel.isConnected) {
-      if (Number.isFinite(state.lastProgress) && state.lastProgress >= 0.98) beginAutoLoopWait();
-      else stopAuto('reel_panel_missing');
+      beginAutoLoopWait();
       return;
     }
-    if (state.autoHeld && state.autoHoldStartedAt != null && now() - state.autoHoldStartedAt >= CFG.autoMaxHoldMs) {
+    if (state.autoHeld && state.autoHoldStartedAt != null && t - state.autoHoldStartedAt >= CFG.autoMaxHoldMs) {
       setAutoHold(false, true);
       state.autoWaitFrames = 2;
       return;
     }
-    if (f.progressFresh && Number.isFinite(f.progress) && f.progress > 0.001) state.autoSawPositiveProgress = true;
+    if (f.progressFresh && Number.isFinite(f.progress) && f.progress > 0.001) {
+      state.autoSawPositiveProgress = true;
+      markCycleActivity(t);
+    }
+    if (state.lastReelProgressMoveAt != null && t - state.lastReelProgressMoveAt >= CFG.reelStuckRecastMs) {
+      recoverToCast('reel_progress_stuck', t);
+      return;
+    }
     if (state.autoSawPositiveProgress && f.progressFresh && Number.isFinite(f.progress) && f.progress <= 0.001) {
       beginAutoLoopWait();
       return;
@@ -839,8 +857,7 @@
       state.boxTrack = null;
       state.motionVelocityHistory = [];
       if (state.autoPhase === 'reel') {
-        if (Number.isFinite(state.lastProgress) && state.lastProgress >= 0.98) beginAutoLoopWait();
-        else stopAuto('reel_panel_missing');
+        beginAutoLoopWait();
       }
       if (state.autoRunning && state.autoPhase === 'post_catch_wait' && state.autoReelAbsentSince == null) {
         state.autoReelAbsentSince = t;
@@ -853,8 +870,15 @@
 
     const p = readProgress(reel);
     if (p != null) {
+      if (state.lastObservedProgress == null || Math.abs(p - state.lastObservedProgress) >= 0.005) {
+        state.lastReelProgressMoveAt = t;
+        state.lastObservedProgress = p;
+        markCycleActivity(t);
+      }
       state.lastProgress = p;
       state.lastProgressAt = t;
+    } else if (state.lastReelProgressMoveAt == null) {
+      state.lastReelProgressMoveAt = t;
     }
     const progressAge = state.lastProgressAt == null ? null : t - state.lastProgressAt;
     const progressFresh = progressAge != null && progressAge <= CFG.progressStaleMs;
@@ -892,21 +916,17 @@
   function startAuto() {
     if (state.autoRunning) return;
     if (!state.castPoints.bait || !state.castPoints.water) {
-      state.calibrationMessage = 'Kalibrasi posisi umpan dan area air terlebih dahulu.';
-      updatePanel();
-      return;
-    }
-    if (state.doorAfterCatches > 0 && (!state.castPoints.punch || !state.castPoints.door)) {
-      state.calibrationMessage = 'Kalibrasi posisi Punch dan Door terlebih dahulu (atau set Door = OFF).';
-      updatePanel();
-      return;
+      state.calibrationMessage = 'Kalibrasi umpan/air disarankan; memakai fallback bila kosong.';
     }
     const t = now();
     state.autoRunning = true;
     state.autoRunStartedAt = t;
     state.lastGemGainAt = t;
-    state.baitTapAttempts = 0;
-    state.baitLastAttemptAt = 0;
+    state.lastCycleActivityAt = t;
+    state.lastReelProgressMoveAt = t;
+    state.lastObservedProgress = null;
+    state.recoveryCount = 0;
+    state.dispatchRetryCount = 0;
     state.autoHeld = false;
     state.autoHoldStartedAt = null;
     state.autoLastSwitchAt = 0;
@@ -925,20 +945,23 @@
     state.lastProgress = null;
     state.lastProgressAt = null;
     state.motionVelocityHistory = [];
-    state.calibrationMessage = '';
     state.stopReason = '';
+    clearInterval(state.trackTimer);
     state.trackTimer = setInterval(trackFrame, CFG.sampleIntervalMs);
     phaseSet('casting_bait');
   }
 
-  function stopAuto(reason = 'user_stop') {
+  function stopAuto(reason = 'no_gems_timeout') {
+    if (reason !== 'no_gems_timeout' || !state.securityEnabled) {
+      recoverToCast(reason);
+      return;
+    }
     const t = now();
     if (state.autoRunning && state.autoRunStartedAt != null) {
       state.autoActiveAccumMs += Math.max(0, t - state.autoRunStartedAt);
     }
     state.autoRunning = false;
     state.autoRunStartedAt = null;
-    state.lastGemGainAt = null;
     if (state.autoHeld) attemptAutoRelease();
     clearInterval(state.trackTimer);
     state.trackTimer = null;
@@ -956,12 +979,17 @@
     updatePanel();
   }
 
-  function toggleAuto() {
-    if (state.autoRunning) stopAuto('user_stop');
-    else startAuto();
+  function toggleSecurity() {
+    state.securityEnabled = !state.securityEnabled;
+    if (state.securityEnabled && state.autoRunning) {
+      state.lastGemGainAt = now();
+    }
+    try { localStorage.setItem(CFG.securityEnabledKey, state.securityEnabled ? '1' : '0'); } catch (_) {}
+    state.calibrationMessage = state.securityEnabled
+      ? 'Keamanan 10 menit tanpa gems diaktifkan.'
+      : 'Keamanan 10 menit tanpa gems dimatikan.';
+    updatePanel();
   }
-
-  // ---------- Calibration ----------
 
   const calibrationMarkers = {};
   const MARKER_SPECS = [
@@ -1019,8 +1047,6 @@
   }
   document.addEventListener('pointerdown', onPointerDown, true);
 
-  // ---------- Thick Black / Blue / White Neon Border Styles ----------
-
   const styleEl = document.createElement('style');
   styleEl.textContent = `
     @property --nfa-angle {
@@ -1036,24 +1062,12 @@
       100% { --nfa-angle: 360deg; }
     }
     @keyframes nfaNeonRhythm {
-      0%, 100% {
-        filter: drop-shadow(0 0 8px rgba(59, 130, 246, 0.92)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.48));
-      }
-      13% {
-        filter: drop-shadow(0 0 15px rgba(255, 255, 255, 0.98)) drop-shadow(0 0 24px rgba(59, 130, 246, 1));
-      }
-      28% {
-        filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.72));
-      }
-      45% {
-        filter: drop-shadow(0 0 17px rgba(96, 165, 250, 1)) drop-shadow(0 0 26px rgba(255, 255, 255, 0.75));
-      }
-      62% {
-        filter: drop-shadow(0 0 9px rgba(255, 255, 255, 0.92)) drop-shadow(0 0 18px rgba(59, 130, 246, 0.88));
-      }
-      81% {
-        filter: drop-shadow(0 0 16px rgba(59, 130, 246, 1)) drop-shadow(0 0 24px rgba(255, 255, 255, 0.85));
-      }
+      0%, 100% { filter: drop-shadow(0 0 8px rgba(59, 130, 246, 0.92)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.48)); }
+      13% { filter: drop-shadow(0 0 15px rgba(255, 255, 255, 0.98)) drop-shadow(0 0 24px rgba(59, 130, 246, 1)); }
+      28% { filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.72)); }
+      45% { filter: drop-shadow(0 0 17px rgba(96, 165, 250, 1)) drop-shadow(0 0 26px rgba(255, 255, 255, 0.75)); }
+      62% { filter: drop-shadow(0 0 9px rgba(255, 255, 255, 0.92)) drop-shadow(0 0 18px rgba(59, 130, 246, 0.88)); }
+      81% { filter: drop-shadow(0 0 16px rgba(59, 130, 246, 1)) drop-shadow(0 0 24px rgba(255, 255, 255, 0.85)); }
     }
     #neotopia-fishing-auto-panel {
       position: fixed;
@@ -1073,15 +1087,8 @@
       padding: 3.5px;
       background: conic-gradient(
         from var(--nfa-angle, 0deg),
-        #07090e 0deg,
-        #1d4ed8 42deg,
-        #3b82f6 88deg,
-        #ffffff 126deg,
-        #60a5fa 165deg,
-        #07090e 215deg,
-        #2563eb 272deg,
-        #ffffff 318deg,
-        #07090e 360deg
+        #07090e 0deg, #1d4ed8 42deg, #3b82f6 88deg, #ffffff 126deg,
+        #60a5fa 165deg, #07090e 215deg, #2563eb 272deg, #ffffff 318deg, #07090e 360deg
       );
       -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
       -webkit-mask-composite: xor;
@@ -1098,22 +1105,14 @@
       opacity: 1;
       animation: nfaNeonSpin 2.4s cubic-bezier(0.45, 0.02, 0.58, 0.98) infinite;
     }
-    #neotopia-fishing-auto-panel > * {
-      position: relative;
-      z-index: 1;
-    }
-    #neotopia-fishing-auto-panel button {
-      font-family: Arial, sans-serif;
-      cursor: pointer;
-    }
+    #neotopia-fishing-auto-panel > * { position: relative; z-index: 1; }
+    #neotopia-fishing-auto-panel button { font-family: Arial, sans-serif; cursor: pointer; }
   `;
   document.documentElement.appendChild(styleEl);
 
-  // ---------- Panel ----------
-
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:278px;max-width:calc(100vw - 16px);max-height:74vh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;max-width:calc(100vw - 16px);max-height:74vh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;box-sizing:border-box;';
   panel.innerHTML = `
     <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;margin:-1px -1px 8px;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none;user-select:none;-webkit-user-select:none">
       <span id="nfa-title-text" style="color:#ffffff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Auto Fishing V${CFG.version}</span>
@@ -1142,14 +1141,9 @@
       </div>
     </div>
 
-    <div class="nfa-full-body" style="margin-bottom:7px">
-      <button data-act="autoToggle" style="width:100%;border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
-    </div>
-
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr auto auto;gap:5px;margin-bottom:7px">
-      <button id="nfa-gems-guard-btn" data-act="gemsGuardToggle" style="border:1px solid #2563eb;border-radius:7px;padding:8px 8px;background:#0c1324;color:#ffffff;font-weight:700;font-size:12px;text-align:left">Guard: ON 5m</button>
-      <button data-act="gemsGuardMinus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">−</button>
-      <button data-act="gemsGuardPlus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">+</button>
+    <div class="nfa-full-body" style="display:grid;grid-template-columns:1.1fr 1fr;gap:5px;margin-bottom:7px">
+      <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
+      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:8px 6px;background:#0c1324;color:#ffffff;font-weight:700;font-size:11px;font-variant-numeric:tabular-nums">Sec: ON (10:00)</button>
     </div>
 
     <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;margin-bottom:5px">
@@ -1180,7 +1174,7 @@
     </div>
 
     <div id="nfa-message" class="nfa-full-body" style="margin-top:5px;font-size:11px;font-weight:700;color:#60a5fa"></div>
-    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#94a3b8">Jika kontrol salah, tekan Stop Auto.</div>
+    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#94a3b8">Mode terkunci: hanya keamanan 10m yang dapat mematikan auto.</div>
   `;
 
   const DOOR_PRESETS = [0, 3, 5, 8, 10, 15];
@@ -1219,10 +1213,12 @@
     if (b.dataset.act === 'minimize') return;
     b.addEventListener('click', () => {
       const act = b.dataset.act;
-      if (act === 'autoToggle') toggleAuto();
-      if (act === 'gemsGuardToggle') setGemsGuardEnabled(!state.gemsGuardEnabled);
-      if (act === 'gemsGuardMinus') setGemsGuardMinutes(state.gemsGuardMinutes - 1);
-      if (act === 'gemsGuardPlus') setGemsGuardMinutes(state.gemsGuardMinutes + 1);
+      if (act === 'autoToggle') {
+        if (!state.autoRunning) startAuto();
+        else state.calibrationMessage = 'Auto terkunci aktif (hanya keamanan 10m yang dapat mematikan).';
+        updatePanel();
+      }
+      if (act === 'securityToggle') toggleSecurity();
       if (act === 'calBait') {
         state.calibrationMode = 'bait';
         state.calibrationMessage = 'Ketuk posisi ikon umpan di dalam game.';
@@ -1307,26 +1303,25 @@
     panel.classList.toggle('nfa-neon-active', state.autoRunning);
 
     const badge = panel.querySelector('#nfa-badge');
-    badge.textContent = state.autoRunning ? 'ON' : 'OFF';
+    badge.textContent = state.autoRunning ? 'LOCKED' : 'OFF';
     badge.style.background = state.autoRunning ? '#1d4ed8' : '#090c14';
     badge.style.color = '#ffffff';
     badge.style.borderColor = state.autoRunning ? '#ffffff' : '#1e3a8a';
 
     panel.querySelectorAll('[data-act="autoToggle"]').forEach(btn => {
-      btn.textContent = state.autoRunning ? 'Stop Auto' : 'Start Auto';
+      btn.textContent = state.autoRunning ? 'Auto Locked' : 'Start Auto';
       btn.style.background = state.autoRunning ? '#0f172a' : '#1d4ed8';
-      btn.style.borderColor = state.autoRunning ? '#ffffff' : '#60a5fa';
+      btn.style.borderColor = state.autoRunning ? '#60a5fa' : '#60a5fa';
       btn.style.color = '#ffffff';
     });
 
-    const guardBtn = panel.querySelector('#nfa-gems-guard-btn');
-    if (guardBtn) {
-      guardBtn.textContent = state.gemsGuardEnabled
-        ? `Guard: ON ${state.gemsGuardMinutes}m`
-        : `Guard: OFF ${state.gemsGuardMinutes}m`;
-      guardBtn.style.background = state.gemsGuardEnabled ? '#0f1f3d' : '#0c1324';
-      guardBtn.style.borderColor = state.gemsGuardEnabled ? '#60a5fa' : '#334155';
-      guardBtn.style.color = state.gemsGuardEnabled ? '#ffffff' : '#94a3b8';
+    const secBtn = panel.querySelector('[data-act="securityToggle"]');
+    if (secBtn) {
+      const rem = formatCountdown(getSecurityRemainingMs(t));
+      secBtn.textContent = state.securityEnabled ? `Sec: ON (${rem})` : 'Sec: OFF';
+      secBtn.style.background = state.securityEnabled ? '#172554' : '#090c14';
+      secBtn.style.borderColor = state.securityEnabled ? '#93c5fd' : '#475569';
+      secBtn.style.color = state.securityEnabled ? '#ffffff' : '#94a3b8';
     }
 
     const totalGemsText = `${formatNum(state.totalGems)} Gems`;
@@ -1359,7 +1354,7 @@
     panel.querySelector('#nfa-cal').textContent =
       `Kalibrasi: U ${state.castPoints.bait ? 'OK' : 'belum'} · A ${state.castPoints.water ? 'OK' : 'belum'} · G ${state.castPoints.price ? 'OK' : 'belum'} · K ${state.castPoints.punch ? 'OK' : 'belum'} · P ${state.castPoints.door ? 'OK' : 'belum'}`;
     panel.querySelector('#nfa-phase').textContent =
-      `Fase: ${state.autoPhase}${state.calibrationMode ? ' · menunggu sentuhan ' + (CAL_LABELS[state.calibrationMode] || state.calibrationMode) : ''}`;
+      `Fase: ${state.autoPhase} · recover=${state.recoveryCount}${state.calibrationMode ? ' · menunggu sentuhan ' + (CAL_LABELS[state.calibrationMode] || state.calibrationMode) : ''}`;
 
     const d = state.debug;
     panel.querySelector('#nfa-debug').textContent = state.castPoints.price
@@ -1368,9 +1363,7 @@
 
     let msg = state.calibrationMessage;
     if (!msg && state.autoRunning) {
-      msg = state.autoPhase === 'casting_bait' && state.baitTapAttempts > 0
-        ? `Mencoba ketuk umpan (${state.baitTapAttempts}/${CFG.baitRetryMaxAttempts})…`
-        : state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks “Tap to reel!”…'
+      msg = state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks “Tap to reel!”…'
         : state.autoPhase === 'post_catch_wait' ? 'Tangkapan selesai · menunggu area reel siap untuk siklus berikutnya…'
         : state.autoPhase === 'punching_door' ? 'Mengetuk Punch sebelum masuk door…'
         : state.autoPhase === 'tapping_door' ? 'Mengetuk Door untuk perpindahan world…'
@@ -1378,9 +1371,7 @@
         : '';
     }
     if (!msg && !state.autoRunning && state.stopReason) {
-      msg = state.stopReason === 'no_gems_timeout'
-        ? `Auto berhenti: tidak ada penambahan gems selama ${state.gemsGuardMinutes} menit`
-        : `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}`;
+      msg = `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}`;
     }
     panel.querySelector('#nfa-message').textContent = msg;
 
