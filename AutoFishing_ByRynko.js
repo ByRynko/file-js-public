@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Neotopia Fishing Auto V3.15.7 - Tampermonkey Manual Toggle
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.1
-// @description  Auto fishing locked/manual-toggle loop for Tampermonkey with hold safety watchdog, toggleable 10-minute no-gems security, 2-minute stall recast, and self-healing cycle recovery.
+// @version      3.15.7-tm.6
+// @description  Auto fishing Tampermonkey userscript with window-like multi-edge touch resize, responsive controls, auto-refresh on no-gems security, and upgraded reel controller.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -23,10 +23,16 @@
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
     securityEnabledKey: 'nfa-security-enabled',
-    safetyWatchdogIntervalMs: 25,
+    panelSizeStorageKey: 'nfa-panel-size',
+    panelMinWidthPx: 190,
+    panelMaxWidthPx: 640,
+    panelMinHeightPx: 130,
+    panelMaxHeightRatio: 0.94,
+    safetyWatchdogIntervalMs: 30,
+    panelUpdateIntervalMs: 300,
     noGemsTimeoutMs: 10 * 60 * 1000,
     stallRecastTimeoutMs: 2 * 60 * 1000,
-    sampleIntervalMs: 60,
+    sampleIntervalMs: 65,
     castTapGapMs: 450,
     doorTapGapMs: 450,
     biteWaitTimeoutMs: 120000,
@@ -39,6 +45,7 @@
     worldReadyTimeoutMs: 18000,
     worldQuietConfirmMs: 1000,
     autoCenterBandPx: 8,
+    autoReleaseBandPx: 8,
     autoDirectionVelocityPx: 12,
     autoMaxHoldMs: 950,
     autoReversalWaitFrames: 3,
@@ -65,13 +72,13 @@
     progressStaleMs: 1500,
     reelStuckRecastMs: 35000,
     velocityAlpha: 0.35,
-    catchScanIntervalMs: 250,
+    catchScanIntervalMs: 500,
     catchEndGapMs: 1200,
     gemsSearchRadiusPx: 48
   };
 
   const STOP_LABELS = {
-    no_gems_timeout: 'keamanan aktif: tidak ada penambahan gems selama 10 menit',
+    no_gems_timeout: 'keamanan aktif: tidak ada penambahan gems selama 10 menit (refresh halaman)',
     manual_stop: 'dihentikan manual oleh pengguna',
     water_tap_failed: 'gagal mengetuk area air (pemulihan otomatis)',
     bite_tap_failed: 'gagal mengetuk prompt gigitan (pemulihan otomatis)'
@@ -160,6 +167,7 @@
     worldWaitStartedAt: 0,
     worldQuietSince: null,
     stopReason: '',
+    reloadingPage: false,
     calibrationMode: null,
     calibrationMessage: '',
     castPoints: { bait: null, water: null, price: null, punch: null, door: null },
@@ -169,7 +177,8 @@
     catchCount: 0,
     totalGems: 0,
     debug: { rawPrice: null, price: null },
-    markersHidden: false
+    markersHidden: false,
+    lastPanelRenderAt: 0
   };
 
   function getAutoRuntimeMs(t = now()) {
@@ -241,7 +250,7 @@
       }
     }
     const textNodes = roots.flatMap(root => [root, ...root.querySelectorAll('*')])
-      .filter((el, i, a) => a.indexOf(el) === i).slice(0, 320);
+      .filter((el, i, a) => a.indexOf(el) === i).slice(0, 180);
     for (const el of textNodes) {
       const txt = (el.childElementCount === 0 ? el.textContent : '').trim();
       const m = txt.match(/(?:^|\s)(\d{1,3}(?:[.,]\d+)?)\s*%?(?:\s|$)/);
@@ -315,26 +324,27 @@
     return { el: candidate.el, rect: candidate.rect, trackAgeMs: ageMs, smoothedVelocity: smooth };
   }
 
-  function estimateMotion(fishOut, boxOut, counts) {
-    if (!fishOut || !boxOut || !Number.isFinite(fishOut.smoothedVelocity?.y)) {
+  function estimateMotionRel(fishOut, boxOut, relVy, counts) {
+    if (!fishOut || !boxOut || !Number.isFinite(relVy)) {
       state.motionVelocityHistory = [];
       return { confidence: 0, quality: 'insufficient_pair' };
     }
-    const vy = fishOut.smoothedVelocity.y;
     const history = state.motionVelocityHistory;
-    history.push(vy);
+    history.push(relVy);
     if (history.length > CFG.motionHistorySize) history.shift();
     const center = median(history);
     const mad = median(history.map(v => Math.abs(v - center))) ?? 0;
-    const threshold = Math.min(CFG.motionMaxDeadbandPxPerSec,
-      Math.max(CFG.motionBaseDeadbandPxPerSec, CFG.motionBaseDeadbandPxPerSec + mad * 1.35));
-    const age = fishOut.trackAgeMs ?? 0;
-    const trackFactor = Math.max(0, Math.min(1, age / 360));
+    const threshold = Math.min(
+      CFG.motionMaxDeadbandPxPerSec,
+      Math.max(CFG.motionBaseDeadbandPxPerSec, CFG.motionBaseDeadbandPxPerSec + mad * 1.35)
+    );
+    const minAge = Math.min(fishOut.trackAgeMs ?? 0, boxOut.trackAgeMs ?? 0);
+    const trackFactor = Math.max(0, Math.min(1, minAge / 360));
     const uniquenessFactor = (counts.fish === 1 ? 0.5 : 0.25) + (counts.box === 1 ? 0.5 : 0.25);
-    const speedFactor = Math.min(1, Math.abs(vy) / (threshold * 2.5));
+    const speedFactor = Math.min(1, Math.abs(relVy) / (threshold * 2.5));
     const confidence = round(Math.min(1, trackFactor * 0.45 + uniquenessFactor * 0.35 + speedFactor * 0.20), 2);
     const quality = confidence >= 0.72 ? 'high' : confidence >= 0.48 ? 'medium' : 'low';
-    return { confidence, quality };
+    return { confidence, quality, threshold };
   }
 
   function dispatchPointer(down) {
@@ -409,11 +419,35 @@
     if (now() - state.autoHoldStartedAt >= CFG.autoMaxHoldMs) attemptAutoRelease();
   }
 
+  function triggerPageReload(reason = 'no_gems_timeout') {
+    if (state.reloadingPage) return;
+    state.reloadingPage = true;
+    state.calibrationMessage = `Melakukan refresh halaman (${reason})...`;
+    try {
+      if (state.autoHeld) attemptAutoRelease();
+      state.autoRunning = false;
+      clearInterval(state.trackTimer);
+      state.trackTimer = null;
+      if (typeof watchdogTimer !== 'undefined') clearInterval(watchdogTimer);
+      if (typeof loopTimer !== 'undefined') clearInterval(loopTimer);
+      if (typeof catchTimer !== 'undefined') clearInterval(catchTimer);
+    } catch (_) {}
+    requestPanelUpdate(true);
+    setTimeout(() => {
+      try {
+        window.location.reload();
+      } catch (_) {
+        window.location.href = window.location.href;
+      }
+    }, 120);
+  }
+
   function enforceNoGemsSafety(t = now()) {
-    if (!state.autoRunning || !state.securityEnabled) return;
+    if (!state.autoRunning || !state.securityEnabled || state.reloadingPage) return;
     if (state.lastGemGainAt == null) state.lastGemGainAt = t;
     if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
       stopAuto('no_gems_timeout');
+      triggerPageReload('no_gems_timeout');
     }
   }
 
@@ -431,7 +465,7 @@
       state.autoHoldStartedAt = t;
       state.autoLastSwitchAt = t;
       markCycleActivity(t);
-      updatePanel();
+      requestPanelUpdate(true);
     } else {
       attemptAutoRelease();
     }
@@ -442,7 +476,7 @@
     state.autoPhase = phase;
     state.autoPhaseStartedAt = t;
     markCycleActivity(t);
-    updatePanel();
+    requestPanelUpdate(true);
   }
 
   function calibratedPoint(which) {
@@ -454,12 +488,10 @@
     };
   }
 
-  function fallbackCastPoint(which) {
+  function fallbackWaterPoint() {
     const w = Math.max(1, document.documentElement.clientWidth);
     const h = Math.max(1, document.documentElement.clientHeight);
-    if (which === 'bait') return { x: Math.round(w * 0.85), y: Math.round(h * 0.82) };
-    if (which === 'water') return { x: Math.round(w * 0.5), y: Math.round(h * 0.55) };
-    return null;
+    return { x: Math.round(w * 0.5), y: Math.round(h * 0.55) };
   }
 
   function resetCycleTracking() {
@@ -488,7 +520,7 @@
     state.worldWaitStartedAt = 0;
     state.worldQuietSince = null;
     resetCycleTracking();
-    state.calibrationMessage = `Pemulihan otomatis (${reason}) → kembali ke cast.`;
+    state.calibrationMessage = `Pemulihan otomatis (${reason}) -> kembali ke cast.`;
     phaseSet('casting_bait');
     markCycleActivity(t);
   }
@@ -502,10 +534,10 @@
   }
 
   function findBitePrompt() {
-    const els = [...document.querySelectorAll('body *')].filter(el => {
+    const els = [...document.querySelectorAll('button,[role="button"],a,div,span')].filter(el => {
       if (panel.contains(el) || !visible(el) || el.children.length) return false;
       const txt = (el.textContent || '').trim().replace(/\s+/g, ' ');
-      return /tap\s+to\s+reel!?/i.test(txt);
+      return txt.length <= 40 && /tap\s+to\s+reel!?/i.test(txt);
     });
     if (!els.length) return null;
     els.sort((a, b) => {
@@ -559,10 +591,15 @@
 
     let best = null;
     let bestDist = CFG.gemsSearchRadiusPx;
-    for (const el of document.body.querySelectorAll('span,div,p,strong,b')) {
-      if (panel.contains(el) || !visible(el) || el.children.length > 1) continue;
+    const nodes = document.body.querySelectorAll('span,div,p,strong,b');
+    const limit = Math.min(nodes.length, 450);
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i];
+      if (panel.contains(el) || el.children.length > 1) continue;
       const r = el.getBoundingClientRect();
-      if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
+      if (r.bottom < y - CFG.gemsSearchRadiusPx || r.top > y + CFG.gemsSearchRadiusPx ||
+          r.right < x - CFG.gemsSearchRadiusPx || r.left > x + CFG.gemsSearchRadiusPx) continue;
+      if (!visible(el)) continue;
       const txt = extractOwnText(el);
       const gems = parseGemsText(txt);
       if (gems == null) continue;
@@ -604,7 +641,7 @@
         state.totalGems += gems;
         state.lastGemGainAt = t;
         markCycleActivity(t);
-        updatePanel();
+        requestPanelUpdate(true);
       }
     } else if (state.catchActive && t - state.catchLastReadableAt > CFG.catchEndGapMs) {
       state.catchActive = false;
@@ -612,14 +649,19 @@
   }
 
   function hasLoadingOverlay() {
-    for (const el of document.body.querySelectorAll('div,span,p')) {
-      if (panel.contains(el) || !visible(el)) continue;
-      const r = el.getBoundingClientRect();
+    const nodes = document.body.querySelectorAll('div,span,p');
+    const limit = Math.min(nodes.length, 350);
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i];
+      if (panel.contains(el)) continue;
       const cls = typeof el.className === 'string' ? el.className : '';
       const id = el.id || '';
+      const matchedCls = /loading|traveling|travelling|entering|warp|portal|world.*load/i.test(cls + ' ' + id);
+      if (!matchedCls && el.children.length > 0) continue;
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
       const txt = extractOwnText(el);
-      if (/loading|traveling|travelling|entering|warp|portal|world.*load/i.test(cls + ' ' + id) &&
-          (r.width * r.height > 12000 || /loading|travel|world|warp/i.test(txt))) {
+      if (matchedCls && (r.width * r.height > 12000 || /loading|travel|world|warp/i.test(txt))) {
         return true;
       }
       if (el.children.length === 0 && /^(loading|traveling\.\.\.|entering world\.\.\.|warping\.\.\.)$/i.test(txt)) {
@@ -656,8 +698,13 @@
     const elapsed = t - state.autoPhaseStartedAt;
 
     if (state.autoPhase === 'casting_bait' && elapsed >= 120) {
-      const pt = calibratedPoint('bait') || fallbackCastPoint('bait');
-      if (!dispatchTapAt(pt)) {
+      const baitPt = calibratedPoint('bait');
+      if (!baitPt) {
+        state.calibrationMessage = 'Kalibrasi Umpan (U) belum diatur -> lewati ke Air.';
+        phaseSet('casting_water');
+        return;
+      }
+      if (!dispatchTapAt(baitPt)) {
         state.dispatchRetryCount++;
         if (state.dispatchRetryCount >= 4) {
           state.autoPhaseStartedAt = t + 1200;
@@ -671,7 +718,7 @@
     }
 
     if (state.autoPhase === 'casting_water' && elapsed >= CFG.castTapGapMs) {
-      const pt = calibratedPoint('water') || fallbackCastPoint('water');
+      const pt = calibratedPoint('water') || fallbackWaterPoint();
       if (!dispatchTapAt(pt)) {
         state.dispatchRetryCount++;
         if (state.dispatchRetryCount >= 4) recoverToCast('water_tap_failed', t);
@@ -690,7 +737,7 @@
         if (state.doorAfterCatches > 0 && state.catchesSinceDoor >= state.doorAfterCatches) {
           if (!state.castPoints.punch || !state.castPoints.door) {
             state.catchesSinceDoor = 0;
-            state.calibrationMessage = 'Punch/Door belum dikalibrasi → lanjut cast.';
+            state.calibrationMessage = 'Punch/Door belum dikalibrasi -> lanjut cast.';
             phaseSet('casting_bait');
             return;
           }
@@ -797,7 +844,7 @@
     phaseSet('post_catch_wait');
   }
 
-  function autoControllerStep(f) {
+  function autoControllerStepUpgraded(f) {
     if (!state.autoRunning || state.autoPhase !== 'reel') return;
     const t = now();
     if (!state.reel || !state.reel.isConnected) {
@@ -809,28 +856,36 @@
       state.autoWaitFrames = 2;
       return;
     }
-    if (f.progressFresh && Number.isFinite(f.progress) && f.progress > 0.001) {
-      state.autoSawPositiveProgress = true;
-      markCycleActivity(t);
+    if (f.progressFresh && Number.isFinite(f.progress)) {
+      if (f.progress > 0.001) {
+        state.autoSawPositiveProgress = true;
+        markCycleActivity(t);
+      } else if (state.autoSawPositiveProgress && f.progress <= 0.001) {
+        beginAutoLoopWait();
+        return;
+      }
     }
     if (state.lastReelProgressMoveAt != null && t - state.lastReelProgressMoveAt >= CFG.reelStuckRecastMs) {
       recoverToCast('reel_progress_stuck', t);
       return;
     }
-    if (state.autoSawPositiveProgress && f.progressFresh && Number.isFinite(f.progress) && f.progress <= 0.001) {
-      beginAutoLoopWait();
-      return;
-    }
-    if (!f.fish || !f.box || !Number.isFinite(f.relativeVelocityY) || !Number.isFinite(f.fishBoxDeltaY) ||
-        f.motionQuality === 'insufficient_pair' || f.motionConfidence < CFG.autoMinConfidence ||
-        (f.fish.trackAgeMs ?? 0) < CFG.autoMinTrackAgeMs || (f.box.trackAgeMs ?? 0) < CFG.autoMinTrackAgeMs) {
+    const fishAge = f.fish?.trackAgeMs ?? 0;
+    const boxAge = f.box?.trackAgeMs ?? 0;
+    if (
+      !f.fish || !f.box || f.sameElement ||
+      !Number.isFinite(f.relativeVelocityY) || !Number.isFinite(f.fishBoxDeltaY) ||
+      f.motionQuality === 'insufficient_pair' ||
+      f.motionConfidence < CFG.autoMinConfidence ||
+      fishAge < CFG.autoMinTrackAgeMs || boxAge < CFG.autoMinTrackAgeMs
+    ) {
       if (state.autoHeld) setAutoHold(false, true);
       state.autoWaitFrames = 0;
       return;
     }
 
-    const band = CFG.autoDirectionVelocityPx;
-    const dir = f.relativeVelocityY > band ? 'down' : f.relativeVelocityY < -band ? 'up' : 'stable';
+    const bandVel = CFG.autoDirectionVelocityPx;
+    const releaseBandPx = CFG.autoReleaseBandPx ?? CFG.autoCenterBandPx;
+    const dir = f.relativeVelocityY > bandVel ? 'down' : f.relativeVelocityY < -bandVel ? 'up' : 'stable';
     if (dir !== 'stable' && state.autoLastDirection !== 'unknown' && dir !== state.autoLastDirection) {
       state.autoWaitFrames = CFG.autoReversalWaitFrames;
       state.autoLastDirection = dir;
@@ -842,12 +897,16 @@
     }
     if (dir !== 'stable') state.autoLastDirection = dir;
 
-    if (dir === 'down') {
+    if (f.fishBoxDeltaY < -CFG.autoCenterBandPx && dir !== 'down') {
+      setAutoHold(true);
+      return;
+    }
+    if (f.fishBoxDeltaY > releaseBandPx && dir !== 'up') {
       setAutoHold(false);
       return;
     }
-    if (dir === 'up' && f.fishBoxDeltaY < -CFG.autoCenterBandPx) {
-      setAutoHold(true);
+    if (dir === 'down' && f.fishBoxDeltaY > 0) {
+      setAutoHold(false);
     }
   }
 
@@ -900,14 +959,19 @@
 
     const fishOut = updateTrack('fishTrack', fish, t);
     const boxOut = updateTrack('boxTrack', box, t);
-    const motion = estimateMotion(fishOut, boxOut, { fish: found.fish.length, box: found.boxes.length });
+    const sameElement = Boolean(fishOut && boxOut && fishOut.el === boxOut.el);
     const fishBoxDeltaY = fishOut && boxOut ? fishOut.rect.centerY - boxOut.rect.centerY : null;
-    const relativeVelocityY = Number.isFinite(fishOut?.smoothedVelocity?.y) && Number.isFinite(boxOut?.smoothedVelocity?.y)
-      ? fishOut.smoothedVelocity.y - boxOut.smoothedVelocity.y : null;
+    const relativeVelocityY = (Number.isFinite(fishOut?.smoothedVelocity?.y) && Number.isFinite(boxOut?.smoothedVelocity?.y))
+      ? fishOut.smoothedVelocity.y - boxOut.smoothedVelocity.y
+      : null;
+    const motion = sameElement
+      ? { confidence: 0, quality: 'insufficient_pair' }
+      : estimateMotionRel(fishOut, boxOut, relativeVelocityY, { fish: found.fish.length, box: found.boxes.length });
 
-    autoControllerStep({
+    autoControllerStepUpgraded({
       fish: fishOut ? { trackAgeMs: fishOut.trackAgeMs } : null,
       box: boxOut ? { trackAgeMs: boxOut.trackAgeMs } : null,
+      sameElement,
       progress: state.lastProgress,
       progressFresh,
       motionQuality: motion.quality,
@@ -919,8 +983,8 @@
 
   function startAuto() {
     if (state.autoRunning) return;
-    if (!state.castPoints.bait || !state.castPoints.water) {
-      state.calibrationMessage = 'Kalibrasi umpan/air disarankan; memakai fallback bila kosong.';
+    if (!state.castPoints.bait) {
+      state.calibrationMessage = 'Umpan belum dikalibrasi; akan langsung ke posisi Air.';
     }
     const t = now();
     state.autoRunning = true;
@@ -956,10 +1020,6 @@
   }
 
   function stopAuto(reason = 'manual_stop') {
-    if (reason !== 'no_gems_timeout' && reason !== 'manual_stop' && !state.securityEnabled) {
-      recoverToCast(reason);
-      return;
-    }
     if (reason === 'no_gems_timeout' && !state.securityEnabled) {
       recoverToCast(reason);
       return;
@@ -986,7 +1046,7 @@
     if (reason === 'manual_stop') {
       state.calibrationMessage = 'Auto dimatikan manual. Tekan Start Auto untuk melanjutkan.';
     }
-    updatePanel();
+    requestPanelUpdate(true);
   }
 
   function toggleSecurity() {
@@ -996,9 +1056,9 @@
     }
     try { localStorage.setItem(CFG.securityEnabledKey, state.securityEnabled ? '1' : '0'); } catch (_) {}
     state.calibrationMessage = state.securityEnabled
-      ? 'Keamanan 10 menit tanpa gems diaktifkan.'
-      : 'Keamanan 10 menit tanpa gems dimatikan.';
-    updatePanel();
+      ? 'Keamanan 10 menit (auto-refresh) diaktifkan.'
+      : 'Keamanan 10 menit (auto-refresh) dimatikan.';
+    requestPanelUpdate(true);
   }
 
   const calibrationMarkers = {};
@@ -1012,6 +1072,8 @@
   const CAL_LABELS = { bait: 'umpan', water: 'area air', price: 'area gems', punch: 'punch', door: 'door' };
 
   function renderCalibrationMarkers() {
+    const vw = Math.max(1, document.documentElement.clientWidth);
+    const vh = Math.max(1, document.documentElement.clientHeight);
     for (const spec of MARKER_SPECS) {
       let marker = calibrationMarkers[spec.key];
       const point = state.castPoints[spec.key];
@@ -1023,15 +1085,15 @@
       if (!marker) {
         marker = document.createElement('div');
         marker.setAttribute('aria-hidden', 'true');
-        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid #ffffff;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#05070c;box-shadow:0 0 0 2px #05070c,0 0 8px rgba(59,130,246,0.75);pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
+        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid #ffffff;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#05070c;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
         document.documentElement.appendChild(marker);
         calibrationMarkers[spec.key] = marker;
         marker.textContent = spec.label;
         marker.title = spec.title;
         marker.style.background = spec.color;
       }
-      marker.style.left = (point.x * Math.max(1, document.documentElement.clientWidth)) + 'px';
-      marker.style.top = (point.y * Math.max(1, document.documentElement.clientHeight)) + 'px';
+      marker.style.left = (point.x * vw) + 'px';
+      marker.style.top = (point.y * vh) + 'px';
       marker.style.display = 'flex';
     }
   }
@@ -1040,7 +1102,7 @@
     state.markersHidden = hidden;
     try { localStorage.setItem(CFG.markersHiddenKey, hidden ? '1' : '0'); } catch (_) {}
     renderCalibrationMarkers();
-    updatePanel();
+    requestPanelUpdate(true);
   }
 
   function onPointerDown(e) {
@@ -1053,83 +1115,145 @@
     renderCalibrationMarkers();
     state.calibrationMessage = `Posisi ${CAL_LABELS[mode] || mode} tersimpan.`;
     state.calibrationMode = null;
-    updatePanel();
+    requestPanelUpdate(true);
   }
   document.addEventListener('pointerdown', onPointerDown, true);
 
   const styleEl = document.createElement('style');
   styleEl.id = 'neotopia-fishing-auto-style';
   styleEl.textContent = `
-    @property --nfa-angle {
-      syntax: '<angle>';
-      initial-value: 0deg;
-      inherits: false;
-    }
-    @keyframes nfaNeonSpin {
-      0% { --nfa-angle: 0deg; }
-      24% { --nfa-angle: 112deg; }
-      51% { --nfa-angle: 198deg; }
-      76% { --nfa-angle: 289deg; }
-      100% { --nfa-angle: 360deg; }
-    }
-    @keyframes nfaNeonRhythm {
-      0%, 100% { filter: drop-shadow(0 0 8px rgba(59, 130, 246, 0.92)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.48)); }
-      13% { filter: drop-shadow(0 0 15px rgba(255, 255, 255, 0.98)) drop-shadow(0 0 24px rgba(59, 130, 246, 1)); }
-      28% { filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.72)); }
-      45% { filter: drop-shadow(0 0 17px rgba(96, 165, 250, 1)) drop-shadow(0 0 26px rgba(255, 255, 255, 0.75)); }
-      62% { filter: drop-shadow(0 0 9px rgba(255, 255, 255, 0.92)) drop-shadow(0 0 18px rgba(59, 130, 246, 0.88)); }
-      81% { filter: drop-shadow(0 0 16px rgba(59, 130, 246, 1)) drop-shadow(0 0 24px rgba(255, 255, 255, 0.85)); }
-    }
     #neotopia-fishing-auto-panel {
       position: fixed;
-      isolation: isolate;
-      background: #07090e;
+      background: #0b0f17;
       color: #ffffff;
-      border-radius: 12px;
-      border: 3.5px solid transparent;
-      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.92);
-      animation: nfaNeonRhythm 3.4s ease-in-out infinite;
+      border-radius: 10px;
+      border: 1.5px solid #2563eb;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.72);
+      container-type: inline-size;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
     }
-    #neotopia-fishing-auto-panel::before {
-      content: "";
+    #neotopia-fishing-auto-panel.nfa-resizing {
+      border-color: #60a5fa;
+    }
+    #neotopia-fishing-auto-panel .nfa-scroll-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 2px;
+    }
+    #neotopia-fishing-auto-panel button {
+      font-family: Arial, sans-serif;
+      cursor: pointer;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      touch-action: manipulation;
+    }
+    .nfa-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+    .nfa-grid-top { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 5px; }
+    .nfa-grid-door { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
+    .nfa-card { background: #0c111d; border: 1px solid #172554; border-radius: 8px; padding: 6px 7px; min-width: 0; }
+
+    .nfa-rz-right {
       position: absolute;
-      inset: -3.5px;
-      border-radius: inherit;
-      padding: 3.5px;
-      background: conic-gradient(
-        from var(--nfa-angle, 0deg),
-        #07090e 0deg, #1d4ed8 42deg, #3b82f6 88deg, #ffffff 126deg,
-        #60a5fa 165deg, #07090e 215deg, #2563eb 272deg, #ffffff 318deg, #07090e 360deg
-      );
-      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-      -webkit-mask-composite: xor;
-      mask-composite: exclude;
-      pointer-events: none;
-      z-index: 2;
-      opacity: 0.82;
-      animation: nfaNeonSpin 4.5s cubic-bezier(0.38, 0.05, 0.62, 0.95) infinite;
+      top: 6px;
+      right: -6px;
+      width: 14px;
+      height: calc(100% - 20px);
+      cursor: ew-resize;
+      touch-action: none;
+      z-index: 5;
     }
-    #neotopia-fishing-auto-panel.nfa-neon-active {
-      animation: nfaNeonRhythm 2.5s ease-in-out infinite;
+    .nfa-rz-bottom {
+      position: absolute;
+      left: 6px;
+      bottom: -6px;
+      width: calc(100% - 22px);
+      height: 14px;
+      cursor: ns-resize;
+      touch-action: none;
+      z-index: 5;
     }
-    #neotopia-fishing-auto-panel.nfa-neon-active::before {
-      opacity: 1;
-      animation: nfaNeonSpin 2.4s cubic-bezier(0.45, 0.02, 0.58, 0.98) infinite;
+    .nfa-rz-corner {
+      position: absolute;
+      right: -5px;
+      bottom: -5px;
+      width: 26px;
+      height: 26px;
+      cursor: nwse-resize;
+      touch-action: none;
+      z-index: 6;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      padding: 3px;
     }
-    #neotopia-fishing-auto-panel > * { position: relative; z-index: 1; }
-    #neotopia-fishing-auto-panel button { font-family: Arial, sans-serif; cursor: pointer; }
+    .nfa-rz-corner::after {
+      content: "";
+      width: 12px;
+      height: 12px;
+      border-right: 2.5px solid #93c5fd;
+      border-bottom: 2.5px solid #93c5fd;
+      border-bottom-right-radius: 3px;
+      opacity: 0.9;
+    }
+    #neotopia-fishing-auto-panel.nfa-minimized .nfa-rz-bottom,
+    #neotopia-fishing-auto-panel.nfa-minimized .nfa-rz-corner {
+      display: none;
+    }
+
+    @container (max-width: 235px) {
+      #neotopia-fishing-auto-panel .nfa-grid-2,
+      #neotopia-fishing-auto-panel .nfa-grid-top {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      #neotopia-fishing-auto-panel button {
+        font-size: 10px !important;
+        padding: 5px 5px !important;
+      }
+      #neotopia-fishing-auto-panel #nfa-total-gems {
+        font-size: 13px !important;
+      }
+      #neotopia-fishing-auto-panel #nfa-action {
+        font-size: 12px !important;
+      }
+    }
+    @container (min-width: 370px) {
+      #neotopia-fishing-auto-panel .nfa-cal-row {
+        grid-template-columns: repeat(5, minmax(0, 1fr)) !important;
+      }
+      #neotopia-fishing-auto-panel button {
+        font-size: 12px !important;
+      }
+    }
+    @container (min-width: 460px) {
+      #neotopia-fishing-auto-panel .nfa-stats-row {
+        grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+      }
+    }
   `;
   document.documentElement.appendChild(styleEl);
 
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;max-width:calc(100vw - 16px);max-height:74vh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;height:430px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
   panel.innerHTML = `
-    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;margin:-1px -1px 8px;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none;user-select:none;-webkit-user-select:none">
+    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none;user-select:none;-webkit-user-select:none;flex-shrink:0">
       <span id="nfa-title-text" style="color:#ffffff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Auto Fishing V${CFG.version}</span>
       <span style="display:flex;align-items:center;gap:6px;flex-shrink:0">
         <span id="nfa-badge" style="font-size:10px;padding:2px 7px;border-radius:10px;background:#090c14;color:#93c5fd;border:1px solid #1e3a8a">OFF</span>
-        <button data-act="minimize" style="padding:2px 8px;border:1px solid #3b82f6;border-radius:5px;background:#090c14;color:#ffffff;font-weight:700">−</button>
+        <button data-act="minimize" style="padding:2px 8px;border:1px solid #3b82f6;border-radius:5px;background:#090c14;color:#ffffff;font-weight:700">-</button>
       </span>
     </div>
 
@@ -1139,53 +1263,56 @@
       <span id="nfa-mini-runtime" style="color:#93c5fd;font-variant-numeric:tabular-nums;white-space:nowrap">00:00:00</span>
     </div>
 
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
-      <div style="background:#0c111d;border:1px solid #172554;border-radius:8px;padding:7px 8px">
-        <div style="font-size:10px;color:#60a5fa;font-weight:700">AKUMULASI GEMS</div>
-        <div id="nfa-total-gems" style="font-size:15px;font-weight:700;color:#ffffff;margin-top:2px">0</div>
-        <div id="nfa-gems-meta" style="font-size:10px;color:#cbd5e1;margin-top:2px">0 tangkapan · avg 0</div>
+    <div class="nfa-scroll-body nfa-full-body">
+      <div class="nfa-grid-2 nfa-stats-row">
+        <div class="nfa-card">
+          <div style="font-size:10px;color:#60a5fa;font-weight:700">AKUMULASI GEMS</div>
+          <div id="nfa-total-gems" style="font-size:15px;font-weight:700;color:#ffffff;margin-top:2px">0</div>
+          <div id="nfa-gems-meta" style="font-size:10px;color:#cbd5e1;margin-top:2px">0 tangkapan · avg 0</div>
+        </div>
+        <div class="nfa-card">
+          <div style="font-size:10px;color:#60a5fa;font-weight:700">STATUS AKSI</div>
+          <div id="nfa-action" style="font-size:14px;font-weight:700;color:#ffffff;margin-top:2px">IDLE</div>
+          <div id="nfa-last-gems" style="font-size:10px;color:#cbd5e1;margin-top:2px">Terakhir: —</div>
+        </div>
       </div>
-      <div style="background:#0c111d;border:1px solid #172554;border-radius:8px;padding:7px 8px">
-        <div style="font-size:10px;color:#60a5fa;font-weight:700">STATUS AKSI</div>
-        <div id="nfa-action" style="font-size:14px;font-weight:700;color:#ffffff;margin-top:2px">IDLE</div>
-        <div id="nfa-last-gems" style="font-size:10px;color:#cbd5e1;margin-top:2px">Terakhir: —</div>
+
+      <div class="nfa-grid-top">
+        <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
+        <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:8px 6px;background:#0c1324;color:#ffffff;font-weight:700;font-size:11px;font-variant-numeric:tabular-nums">Sec: ON (10:00)</button>
       </div>
+
+      <div class="nfa-grid-2 nfa-cal-row">
+        <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Umpan</button>
+        <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Air</button>
+        <button data-act="calPrice" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Gems</button>
+        <button data-act="calPunch" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Punch</button>
+        <button data-act="calDoor" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Door</button>
+      </div>
+
+      <div class="nfa-grid-door">
+        <button id="nfa-door-cycle-btn" data-act="doorCyclePreset" style="border:1px solid #2563eb;border-radius:7px;padding:8px 8px;background:#0c1324;color:#ffffff;font-weight:700;font-size:12px;text-align:left">Door: 5x (0)</button>
+        <button data-act="doorMinus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">-</button>
+        <button data-act="doorPlus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">+</button>
+      </div>
+
+      <div class="nfa-grid-2">
+        <button data-act="toggleMarkers" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Lingkaran</button>
+        <button data-act="resetTotal" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#93c5fd;font-size:11px;font-weight:700">Reset Gems</button>
+      </div>
+
+      <div style="background:#090d16;border:1px solid #172554;border-radius:7px;padding:6px 7px;font-size:10px;color:#e2e8f0">
+        <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
+        <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
+        <div id="nfa-debug" style="margin-top:2px;color:#93c5fd">Baca gems: —</div>
+      </div>
+
+      <div id="nfa-message" style="font-size:11px;font-weight:700;color:#60a5fa"></div>
     </div>
 
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:1.1fr 1fr;gap:5px;margin-bottom:7px">
-      <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px">Start Auto</button>
-      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:8px 6px;background:#0c1324;color:#ffffff;font-weight:700;font-size:11px;font-variant-numeric:tabular-nums">Sec: ON (10:00)</button>
-    </div>
-
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(2,1fr);gap:5px;margin-bottom:5px">
-      <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Umpan</button>
-      <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Air</button>
-    </div>
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:7px">
-      <button data-act="calPrice" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Gems</button>
-      <button data-act="calPunch" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Punch</button>
-      <button data-act="calDoor" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Set Door</button>
-    </div>
-
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr auto auto;gap:5px;margin-bottom:7px">
-      <button id="nfa-door-cycle-btn" data-act="doorCyclePreset" style="border:1px solid #2563eb;border-radius:7px;padding:8px 8px;background:#0c1324;color:#ffffff;font-weight:700;font-size:12px;text-align:left">Door: 5x (0)</button>
-      <button data-act="doorMinus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">−</button>
-      <button data-act="doorPlus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#ffffff;font-weight:700;font-size:13px">+</button>
-    </div>
-
-    <div class="nfa-full-body" style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-bottom:7px">
-      <button data-act="toggleMarkers" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#ffffff;font-size:11px;font-weight:700">Lingkaran</button>
-      <button data-act="resetTotal" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#93c5fd;font-size:11px;font-weight:700">Reset Gems</button>
-    </div>
-
-    <div class="nfa-full-body" style="background:#090d16;border:1px solid #172554;border-radius:7px;padding:6px 7px;font-size:10px;color:#e2e8f0">
-      <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
-      <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
-      <div id="nfa-debug" style="margin-top:2px;color:#93c5fd">Baca gems: —</div>
-    </div>
-
-    <div id="nfa-message" class="nfa-full-body" style="margin-top:5px;font-size:11px;font-weight:700;color:#60a5fa"></div>
-    <div class="nfa-full-body" style="margin-top:4px;font-size:10px;color:#94a3b8">Toggle manual aktif: Start/Stop Auto aman tanpa merusak loop.</div>
+    <div class="nfa-rz-right" data-rz="right" title="Tarik untuk mengubah lebar"></div>
+    <div class="nfa-rz-bottom" data-rz="bottom" title="Tarik untuk mengubah tinggi"></div>
+    <div class="nfa-rz-corner" data-rz="both" title="Tarik untuk mengubah ukuran panel"></div>
   `;
 
   const DOOR_PRESETS = [0, 3, 5, 8, 10, 15];
@@ -1196,7 +1323,7 @@
     state.calibrationMessage = state.doorAfterCatches > 0
       ? `Masuk door (Punch -> Door) tiap ${state.doorAfterCatches} tangkapan.`
       : 'Masuk door otomatis dinonaktifkan (OFF).';
-    updatePanel();
+    requestPanelUpdate(true);
   }
 
   function cycleDoorPreset() {
@@ -1209,11 +1336,57 @@
   const titleTextEl = panel.querySelector('#nfa-title-text');
   const miniSummary = panel.querySelector('#nfa-mini-summary');
   const fullBodyEls = [...panel.querySelectorAll('.nfa-full-body')];
+  const minBtn = panel.querySelector('[data-act="minimize"]');
+  const badgeEl = panel.querySelector('#nfa-badge');
+  const autoToggleBtns = [...panel.querySelectorAll('[data-act="autoToggle"]')];
+  const secBtn = panel.querySelector('[data-act="securityToggle"]');
+  const miniGemsEl = panel.querySelector('#nfa-mini-gems');
+  const miniRuntimeEl = panel.querySelector('#nfa-mini-runtime');
+  const actionEl = panel.querySelector('#nfa-action');
+  const totalGemsEl = panel.querySelector('#nfa-total-gems');
+  const gemsMetaEl = panel.querySelector('#nfa-gems-meta');
+  const lastGemsEl = panel.querySelector('#nfa-last-gems');
+  const doorBtn = panel.querySelector('#nfa-door-cycle-btn');
+  const calEl = panel.querySelector('#nfa-cal');
+  const phaseEl = panel.querySelector('#nfa-phase');
+  const debugEl = panel.querySelector('#nfa-debug');
+  const messageEl = panel.querySelector('#nfa-message');
+  const toggleMarkersBtn = panel.querySelector('[data-act="toggleMarkers"]');
+
+  function applySavedPanelSize() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CFG.panelSizeStorageKey) || 'null');
+      if (!raw) return;
+      const vw = Math.max(CFG.panelMinWidthPx, document.documentElement.clientWidth - 12);
+      const vh = Math.max(CFG.panelMinHeightPx, document.documentElement.clientHeight * CFG.panelMaxHeightRatio);
+      if (Number.isFinite(raw.w)) {
+        const w = Math.max(CFG.panelMinWidthPx, Math.min(CFG.panelMaxWidthPx, vw, raw.w));
+        panel.style.width = `${Math.round(w)}px`;
+      }
+      if (!panelMinimized && Number.isFinite(raw.h) && raw.h > 0) {
+        const h = Math.max(CFG.panelMinHeightPx, Math.min(vh, raw.h));
+        panel.style.height = `${Math.round(h)}px`;
+      }
+    } catch (_) {}
+  }
+
+  function savePanelSize() {
+    const rect = panel.getBoundingClientRect();
+    try {
+      localStorage.setItem(CFG.panelSizeStorageKey, JSON.stringify({
+        w: Math.round(rect.width),
+        h: panelMinimized ? null : Math.round(rect.height)
+      }));
+    } catch (_) {}
+  }
 
   function applyMinimizeView() {
+    panel.classList.toggle('nfa-minimized', panelMinimized);
     miniSummary.style.display = panelMinimized ? 'flex' : 'none';
     fullBodyEls.forEach(el => { el.style.display = panelMinimized ? 'none' : ''; });
-    minBtn.textContent = panelMinimized ? '□' : '−';
+    if (panelMinimized) panel.style.height = 'auto';
+    else applySavedPanelSize();
+    minBtn.textContent = panelMinimized ? '□' : '-';
     titleTextEl.textContent = panelMinimized
       ? 'AutoFishing By Rynko'
       : `Auto Fishing V${CFG.version}`;
@@ -1227,33 +1400,33 @@
       if (act === 'autoToggle') {
         if (!state.autoRunning) startAuto();
         else stopAuto('manual_stop');
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'securityToggle') toggleSecurity();
       if (act === 'calBait') {
         state.calibrationMode = 'bait';
         state.calibrationMessage = 'Ketuk posisi ikon umpan di dalam game.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'calWater') {
         state.calibrationMode = 'water';
         state.calibrationMessage = 'Ketuk area air untuk melempar kail.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'calPrice') {
         state.calibrationMode = 'price';
         state.calibrationMessage = 'Ketuk teks "Value: ... gems" di layar hasil tangkapan.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'calPunch') {
         state.calibrationMode = 'punch';
         state.calibrationMessage = 'Ketuk posisi tombol/ikon punch di dalam game.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'calDoor') {
         state.calibrationMode = 'door';
         state.calibrationMessage = 'Ketuk posisi door/pintu di dalam game.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'doorCyclePreset') cycleDoorPreset();
       if (act === 'doorMinus') setDoorAfterCatches(state.doorAfterCatches - 1);
@@ -1264,17 +1437,16 @@
         state.catchesSinceDoor = 0;
         state.lastGems = null;
         state.calibrationMessage = 'Akumulasi gems dan hitungan siklus direset.';
-        updatePanel();
+        requestPanelUpdate(true);
       }
       if (act === 'toggleMarkers') setMarkersHidden(!state.markersHidden);
     });
   });
 
-  const minBtn = panel.querySelector('[data-act="minimize"]');
   minBtn.addEventListener('click', () => {
     panelMinimized = !panelMinimized;
     applyMinimizeView();
-    updatePanel();
+    requestPanelUpdate(true);
   });
 
   document.documentElement.appendChild(panel);
@@ -1309,24 +1481,88 @@
   dragHandle.addEventListener('pointercancel', finishPanelDrag);
   dragHandle.addEventListener('lostpointercapture', () => { panelDrag = null; });
 
+  let panelResize = null;
+  panel.querySelectorAll('[data-rz]').forEach(handle => {
+    handle.addEventListener('pointerdown', e => {
+      const axis = handle.dataset.rz;
+      if (panelMinimized && axis !== 'right') return;
+      if (e.button !== undefined && e.button !== 0) return;
+      const rect = panel.getBoundingClientRect();
+      panelResize = {
+        pointerId: e.pointerId,
+        axis,
+        handle,
+        startX: e.clientX,
+        startY: e.clientY,
+        startW: rect.width,
+        startH: rect.height,
+        left: rect.left,
+        top: rect.top
+      };
+      panel.classList.add('nfa-resizing');
+      handle.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    handle.addEventListener('pointermove', e => {
+      if (!panelResize || e.pointerId !== panelResize.pointerId || panelResize.handle !== handle) return;
+      const vw = document.documentElement.clientWidth;
+      const vh = document.documentElement.clientHeight;
+      const maxW = Math.max(CFG.panelMinWidthPx, Math.min(CFG.panelMaxWidthPx, vw - panelResize.left - 6));
+      const maxH = Math.max(CFG.panelMinHeightPx, Math.min(vh * CFG.panelMaxHeightRatio, vh - panelResize.top - 6));
+
+      if (panelResize.axis === 'right' || panelResize.axis === 'both') {
+        const nextW = Math.max(CFG.panelMinWidthPx, Math.min(maxW, panelResize.startW + (e.clientX - panelResize.startX)));
+        panel.style.width = `${Math.round(nextW)}px`;
+      }
+      if (!panelMinimized && (panelResize.axis === 'bottom' || panelResize.axis === 'both')) {
+        const nextH = Math.max(CFG.panelMinHeightPx, Math.min(maxH, panelResize.startH + (e.clientY - panelResize.startY)));
+        panel.style.height = `${Math.round(nextH)}px`;
+      }
+    });
+
+    const finishResize = e => {
+      if (panelResize && e.pointerId === panelResize.pointerId && panelResize.handle === handle) {
+        panelResize = null;
+        panel.classList.remove('nfa-resizing');
+        savePanelSize();
+      }
+    };
+    handle.addEventListener('pointerup', finishResize);
+    handle.addEventListener('pointercancel', finishResize);
+    handle.addEventListener('lostpointercapture', () => {
+      if (panelResize && panelResize.handle === handle) {
+        panelResize = null;
+        panel.classList.remove('nfa-resizing');
+        savePanelSize();
+      }
+    });
+  });
+
   function updatePanel() {
     const t = now();
-    panel.classList.toggle('nfa-neon-active', state.autoRunning);
+    state.lastPanelRenderAt = t;
 
-    const badge = panel.querySelector('#nfa-badge');
-    badge.textContent = state.autoRunning ? 'ON' : 'OFF';
-    badge.style.background = state.autoRunning ? '#1d4ed8' : '#090c14';
-    badge.style.color = '#ffffff';
-    badge.style.borderColor = state.autoRunning ? '#ffffff' : '#1e3a8a';
+    badgeEl.textContent = state.reloadingPage ? 'RELOAD' : (state.autoRunning ? 'ON' : 'OFF');
+    badgeEl.style.background = state.reloadingPage ? '#92400e' : (state.autoRunning ? '#1d4ed8' : '#090c14');
+    badgeEl.style.color = '#ffffff';
+    badgeEl.style.borderColor = state.reloadingPage ? '#fbbf24' : (state.autoRunning ? '#ffffff' : '#1e3a8a');
 
-    panel.querySelectorAll('[data-act="autoToggle"]').forEach(btn => {
+    autoToggleBtns.forEach(btn => {
       btn.textContent = state.autoRunning ? 'Stop Auto' : 'Start Auto';
       btn.style.background = state.autoRunning ? '#7f1d1d' : '#1d4ed8';
       btn.style.borderColor = state.autoRunning ? '#f87171' : '#60a5fa';
       btn.style.color = '#ffffff';
     });
 
-    const secBtn = panel.querySelector('[data-act="securityToggle"]');
+    const totalGemsText = `${formatNum(state.totalGems)} Gems`;
+    const runtimeText = formatRuntime(getAutoRuntimeMs(t));
+    miniGemsEl.textContent = totalGemsText;
+    miniRuntimeEl.textContent = runtimeText;
+
+    if (panelMinimized) return;
+
     if (secBtn) {
       const rem = formatCountdown(getSecurityRemainingMs(t));
       secBtn.textContent = state.securityEnabled ? `Sec: ON (${rem})` : 'Sec: OFF';
@@ -1335,63 +1571,64 @@
       secBtn.style.color = state.securityEnabled ? '#ffffff' : '#94a3b8';
     }
 
-    const totalGemsText = `${formatNum(state.totalGems)} Gems`;
-    const runtimeText = formatRuntime(getAutoRuntimeMs(t));
-    panel.querySelector('#nfa-mini-gems').textContent = totalGemsText;
-    panel.querySelector('#nfa-mini-runtime').textContent = runtimeText;
-
-    const actionEl = panel.querySelector('#nfa-action');
-    actionEl.textContent = state.autoRunning
-      ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase())
-      : 'IDLE';
+    actionEl.textContent = state.reloadingPage
+      ? 'RELOADING'
+      : (state.autoRunning
+          ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase())
+          : 'IDLE');
     actionEl.style.color = state.autoRunning
       ? (state.autoPhase === 'reel' && state.autoHeld ? '#ffffff' : '#60a5fa')
       : '#ffffff';
 
     const avg = state.catchCount > 0 ? Math.round(state.totalGems / state.catchCount) : 0;
-    panel.querySelector('#nfa-total-gems').textContent = formatNum(state.totalGems);
-    panel.querySelector('#nfa-gems-meta').textContent = `${formatNum(state.catchCount)} tangkapan · avg ${formatNum(avg)}`;
-    panel.querySelector('#nfa-last-gems').textContent = state.lastGems != null
+    totalGemsEl.textContent = formatNum(state.totalGems);
+    gemsMetaEl.textContent = `${formatNum(state.catchCount)} tangkapan · avg ${formatNum(avg)}`;
+    lastGemsEl.textContent = state.lastGems != null
       ? `Terakhir: +${formatNum(state.lastGems)}`
       : 'Terakhir: —';
 
-    const doorBtn = panel.querySelector('#nfa-door-cycle-btn');
     if (doorBtn) {
       doorBtn.textContent = state.doorAfterCatches > 0
         ? `Door: ${state.doorAfterCatches}x (${state.catchesSinceDoor})`
         : `Door: OFF (${state.catchesSinceDoor})`;
     }
 
-    panel.querySelector('#nfa-cal').textContent =
+    calEl.textContent =
       `Kalibrasi: U ${state.castPoints.bait ? 'OK' : 'belum'} · A ${state.castPoints.water ? 'OK' : 'belum'} · G ${state.castPoints.price ? 'OK' : 'belum'} · K ${state.castPoints.punch ? 'OK' : 'belum'} · P ${state.castPoints.door ? 'OK' : 'belum'}`;
-    panel.querySelector('#nfa-phase').textContent =
+    phaseEl.textContent =
       `Fase: ${state.autoPhase} · recover=${state.recoveryCount}${state.calibrationMode ? ' · menunggu sentuhan ' + (CAL_LABELS[state.calibrationMode] || state.calibrationMode) : ''}`;
 
     const d = state.debug;
-    panel.querySelector('#nfa-debug').textContent = state.castPoints.price
-      ? `Baca gems: ${d.rawPrice ?? '—'} → ${d.price != null ? formatNum(d.price) : '—'} · aktif=${state.catchActive ? 'ya' : 'tidak'}`
+    debugEl.textContent = state.castPoints.price
+      ? `Baca gems: ${d.rawPrice ?? '—'} -> ${d.price != null ? formatNum(d.price) : '—'} · aktif=${state.catchActive ? 'ya' : 'tidak'}`
       : 'Baca gems: area gems belum dikalibrasi';
 
     let msg = state.calibrationMessage;
     if (!msg && state.autoRunning) {
-      msg = state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks “Tap to reel!”…'
-        : state.autoPhase === 'post_catch_wait' ? 'Tangkapan selesai · menunggu area reel siap untuk siklus berikutnya…'
-        : state.autoPhase === 'punching_door' ? 'Mengetuk Punch sebelum masuk door…'
-        : state.autoPhase === 'tapping_door' ? 'Mengetuk Door untuk perpindahan world…'
-        : state.autoPhase === 'waiting_world_ready' ? 'Menunggu perpindahan world (4–5 detik)…'
+      msg = state.autoPhase === 'waiting_bite' ? 'Mendeteksi teks "Tap to reel!"...'
+        : state.autoPhase === 'post_catch_wait' ? 'Tangkapan selesai · menunggu area reel siap untuk siklus berikutnya...'
+        : state.autoPhase === 'punching_door' ? 'Mengetuk Punch sebelum masuk door...'
+        : state.autoPhase === 'tapping_door' ? 'Mengetuk Door untuk perpindahan world...'
+        : state.autoPhase === 'waiting_world_ready' ? 'Menunggu perpindahan world (4-5 detik)...'
         : '';
     }
     if (!msg && !state.autoRunning && state.stopReason) {
       msg = `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}`;
     }
-    panel.querySelector('#nfa-message').textContent = msg;
+    messageEl.textContent = msg;
 
-    const toggle = panel.querySelector('[data-act="toggleMarkers"]');
-    if (toggle) toggle.textContent = state.markersHidden ? 'Tampilkan' : 'Sembunyikan';
+    if (toggleMarkersBtn) toggleMarkersBtn.textContent = state.markersHidden ? 'Tampilkan' : 'Sembunyikan';
+  }
+
+  function requestPanelUpdate(force = false) {
+    if (force || (now() - state.lastPanelRenderAt >= CFG.panelUpdateIntervalMs)) {
+      updatePanel();
+    }
   }
 
   window.addEventListener('resize', renderCalibrationMarkers, { passive: true });
   renderCalibrationMarkers();
+  applySavedPanelSize();
   applyMinimizeView();
   updatePanel();
 
@@ -1400,8 +1637,8 @@
     const t = now();
     enforceNoGemsSafety(t);
     processAutoPhases();
-    updatePanel();
-  }, 100);
+    requestPanelUpdate(false);
+  }, 120);
   const catchTimer = setInterval(scanCatch, CFG.catchScanIntervalMs);
 
   const cleanup = () => {
