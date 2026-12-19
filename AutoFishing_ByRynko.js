@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Neotopia Fishing Auto V3.15.7 + Auto Drop (6s Scan + Drop Now + Bait Guard)
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.9-autodrop-baitguard-v2
-// @description  Auto fishing with door-entry counter, auto drop toggle, manual Drop Now trigger, offscreen bait click without dropping, non-blocking hotbar bait check, and force-resume fishing on drop error.
+// @version      3.15.7-tm.9-autodrop-baitguard-v3
+// @description  Auto fishing with door-entry counter, auto drop toggle, manual Drop Now trigger, offscreen bait click without dropping, non-blocking hotbar bait check, and clean panel layout.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -26,10 +26,10 @@
     dropDoorThresholdStorageKey: 'nfa-drop-door-threshold',
     securityEnabledKey: 'nfa-security-enabled',
     panelSizeStorageKey: 'nfa-panel-size',
-    panelMinWidthPx: 190,
+    panelMinWidthPx: 210,
     panelMaxWidthPx: 640,
-    panelMinHeightPx: 130,
-    panelMaxHeightRatio: 0.94,
+    panelMinHeightPx: 140,
+    panelMaxHeightRatio: 0.92,
     safetyWatchdogIntervalMs: 30,
     panelUpdateIntervalMs: 300,
     noGemsTimeoutMs: 10 * 60 * 1000,
@@ -79,7 +79,6 @@
     gemsSearchRadiusPx: 48,
     walkPulseMs: 180,
     walkIntervalMs: 1400,
-    // Auto Drop pacing
     dropScanDelayMs: 6000,
     dropAfterScrollMs: 260,
     dropAfterSummonTapMs: 300,
@@ -265,9 +264,8 @@
     debug: { rawPrice: null, price: null },
     markersHidden: false,
     lastPanelRenderAt: 0,
-    // Auto Drop state
     dropEnabled: true,
-    dropDoorThreshold: 3, // 0 = off; sama seperti kontrol door
+    dropDoorThreshold: 3,
     dropScanTimer: null,
     dropGeneration: 0,
     dropRunning: false,
@@ -1076,11 +1074,9 @@
     if (wasAutoRunning) releaseAllArrowKeys();
     phaseSet('dropping_fish');
     try {
-      // 1. Klik bait offscreen terlebih dahulu tanpa melakukan drop pada bait tersebut
       await clickOffscreenBaitWithoutDrop(gen);
       if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
 
-      // 2. Cek hotbar sebagai info saja; jika belum ada, jangan throw error / jangan gagalkan drop
       if (!hasHotbarBait()) {
         state.dropLastError = '';
         state.calibrationMessage = 'Bait belum di hotbar (sudah dicoba munculkan tanpa drop) -> lanjut drop ikan.';
@@ -1567,15 +1563,15 @@
   const styleEl = document.createElement('style');
   styleEl.id = 'neotopia-fishing-auto-style';
   styleEl.textContent = `
-    #neotopia-fishing-auto-panel { position: fixed; background: #0b0f17; color: #ffffff; border-radius: 10px; border: 1.5px solid #2563eb; box-shadow: 0 6px 18px rgba(0,0,0,0.72); container-type: inline-size; display: flex; flex-direction: column; gap: 6px; box-sizing: border-box; user-select: none; transition: opacity 0.15s ease; }
+    #neotopia-fishing-auto-panel { position: fixed; background: #0b0f17; color: #ffffff; border-radius: 10px; border: 1.5px solid #2563eb; box-shadow: 0 6px 18px rgba(0,0,0,0.72); display: flex; flex-direction: column; gap: 5px; box-sizing: border-box; user-select: none; transition: opacity 0.15s ease; }
     #neotopia-fishing-auto-panel.nfa-resizing { border-color: #60a5fa; }
-    #neotopia-fishing-auto-panel .nfa-scroll-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
-    #neotopia-fishing-auto-panel button { font-family: Arial, sans-serif; cursor: pointer; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #neotopia-fishing-auto-panel .nfa-scroll-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-right: 2px; }
+    #neotopia-fishing-auto-panel button { font-family: Arial, sans-serif; cursor: pointer; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; min-height: 30px; }
     .nfa-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
     .nfa-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
     .nfa-grid-top { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 5px; }
     .nfa-grid-door { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
-    .nfa-card { background: #0c111d; border: 1px solid #172554; border-radius: 8px; padding: 6px 7px; min-width: 0; }
+    .nfa-card { background: #0c111d; border: 1px solid #172554; border-radius: 8px; padding: 5px 7px; min-width: 0; }
     .nfa-rz-right { position: absolute; top: 6px; right: -6px; width: 14px; height: calc(100% - 20px); cursor: ew-resize; touch-action: none; z-index: 5; }
     .nfa-rz-bottom { position: absolute; left: 6px; bottom: -6px; width: calc(100% - 22px); height: 14px; cursor: ns-resize; touch-action: none; z-index: 5; }
     .nfa-rz-corner { position: absolute; right: -5px; bottom: -5px; width: 26px; height: 26px; cursor: nwse-resize; touch-action: none; z-index: 6; display: flex; align-items: flex-end; justify-content: flex-end; padding: 3px; }
@@ -1585,13 +1581,13 @@
 
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:296px;height:575px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:8px;font:12px/1.3 Arial,sans-serif;width:308px;height:auto;max-width:calc(100vw - 12px);max-height:92vh;box-sizing:border-box;';
   panel.innerHTML = `
-    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none">
+    <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;padding:6px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none;flex-shrink:0">
       <span id="nfa-title-text">Auto Fishing V${CFG.version}</span>
       <span style="display:flex;align-items:center;gap:6px">
         <span id="nfa-badge" style="font-size:10px;padding:2px 7px;border-radius:10px;background:#090c14;color:#93c5fd;border:1px solid #1e3a8a">OFF</span>
-        <button data-act="minimize" style="padding:2px 8px;border:1px solid #3b82f6;border-radius:5px;background:#090c14;color:#fff;font-weight:700">-</button>
+        <button data-act="minimize" style="min-height:24px;padding:2px 8px;border:1px solid #3b82f6;border-radius:5px;background:#090c14;color:#fff;font-weight:700">-</button>
       </span>
     </div>
     <div id="nfa-mini-summary" style="display:none;align-items:center;justify-content:space-between;gap:6px;background:#0c111d;border:1px solid #1e3a8a;border-radius:8px;padding:6px 7px;font-size:11px;font-weight:700">
@@ -1601,49 +1597,49 @@
     </div>
     <div class="nfa-scroll-body nfa-full-body">
       <div class="nfa-grid-2 nfa-stats-row">
-        <div class="nfa-card"><div style="font-size:10px;color:#60a5fa;font-weight:700">AKUMULASI GEMS</div><div id="nfa-total-gems" style="font-size:15px;font-weight:700">0</div><div id="nfa-gems-meta" style="font-size:10px;color:#cbd5e1">0 tangkapan · avg 0</div></div>
-        <div class="nfa-card"><div style="font-size:10px;color:#60a5fa;font-weight:700">STATUS AKSI</div><div id="nfa-action" style="font-size:14px;font-weight:700">IDLE</div><div id="nfa-last-gems" style="font-size:10px;color:#cbd5e1">Terakhir: —</div></div>
+        <div class="nfa-card"><div style="font-size:10px;color:#60a5fa;font-weight:700">AKUMULASI GEMS</div><div id="nfa-total-gems" style="font-size:14px;font-weight:700">0</div><div id="nfa-gems-meta" style="font-size:10px;color:#cbd5e1">0 tangkapan · avg 0</div></div>
+        <div class="nfa-card"><div style="font-size:10px;color:#60a5fa;font-weight:700">STATUS AKSI</div><div id="nfa-action" style="font-size:13px;font-weight:700">IDLE</div><div id="nfa-last-gems" style="font-size:10px;color:#cbd5e1">Terakhir: —</div></div>
       </div>
       <div class="nfa-grid-top">
-        <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#fff;font-weight:700;font-size:12px">Start Auto</button>
-        <button id="nfa-drop-toggle-btn" data-act="dropToggle" style="border:1px solid #22c55e;border-radius:7px;padding:8px 6px;background:#0c2216;color:#86efac;font-weight:700;font-size:11px">Drop: ON</button>
+        <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:6px;background:#1d4ed8;color:#fff;font-weight:700;font-size:11px">Start Auto</button>
+        <button id="nfa-drop-toggle-btn" data-act="dropToggle" style="border:1px solid #22c55e;border-radius:7px;padding:6px;background:#0c2216;color:#86efac;font-weight:700;font-size:11px">Drop: ON</button>
       </div>
-      <button id="nfa-drop-now-btn" data-act="dropNow" style="border:1px solid #4ade80;border-radius:7px;padding:7px 8px;background:#14532d;color:#dcfce7;font-weight:700;font-size:11px">Drop Now (Scan & Buang)</button>
+      <button id="nfa-drop-now-btn" data-act="dropNow" style="border:1px solid #4ade80;border-radius:7px;padding:6px 8px;background:#14532d;color:#dcfce7;font-weight:700;font-size:11px">Drop Now (Scan & Buang)</button>
       <div class="nfa-grid-door">
-        <button id="nfa-drop-door-btn" data-act="dropDoorPreset" style="border:1px solid #16a34a;border-radius:7px;padding:7px 8px;background:#0b1812;color:#bbf7d0;font-weight:700;font-size:11px;text-align:left">Drop Door: 3x (0)</button>
-        <button data-act="dropDoorMinus" style="padding:7px 11px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">-</button>
-        <button data-act="dropDoorPlus" style="padding:7px 11px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">+</button>
+        <button id="nfa-drop-door-btn" data-act="dropDoorPreset" style="border:1px solid #16a34a;border-radius:7px;padding:6px 8px;background:#0b1812;color:#bbf7d0;font-weight:700;font-size:11px;text-align:left">Drop Door: 3x (0)</button>
+        <button data-act="dropDoorMinus" style="padding:6px 10px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">-</button>
+        <button data-act="dropDoorPlus" style="padding:6px 10px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">+</button>
       </div>
-      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:6px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
-      <div class="nfa-grid-2 nfa-cal-row">
-        <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Umpan</button>
-        <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Air</button>
-        <button data-act="calPrice" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Gems</button>
-        <button data-act="calPunch" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Punch</button>
-        <button data-act="calDoor" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Door</button>
+      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:5px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
+      <div class="nfa-grid-3 nfa-cal-row">
+        <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Umpan</button>
+        <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Air</button>
+        <button data-act="calPrice" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Gems</button>
+        <button data-act="calPunch" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Punch</button>
+        <button data-act="calDoor" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Door</button>
+        <button data-act="resetCal" style="border:1px solid #991b1b;border-radius:6px;padding:5px;background:#2a0d12;color:#fca5a5;font-size:11px;font-weight:700">Reset Kal</button>
       </div>
-      <button data-act="resetCal" style="border:1px solid #991b1b;border-radius:6px;padding:6px 8px;background:#2a0d12;color:#fca5a5;font-size:11px;font-weight:700">Reset Kalibrasi</button>
       <div class="nfa-grid-3">
-        <button data-act="walkLeft" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0c1324;color:#fff;font-size:11px;font-weight:700">← Kiri</button>
-        <button id="nfa-walk-mode-btn" data-act="walkMode" style="border:1px solid #2563eb;border-radius:6px;padding:6px 5px;background:#0c1324;color:#93c5fd;font-size:11px;font-weight:700">Walk: OFF</button>
-        <button data-act="walkRight" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0c1324;color:#fff;font-size:11px;font-weight:700">Kanan →</button>
+        <button data-act="walkLeft" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0c1324;color:#fff;font-size:11px;font-weight:700">← Kiri</button>
+        <button id="nfa-walk-mode-btn" data-act="walkMode" style="border:1px solid #2563eb;border-radius:6px;padding:5px;background:#0c1324;color:#93c5fd;font-size:11px;font-weight:700">Walk: OFF</button>
+        <button data-act="walkRight" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0c1324;color:#fff;font-size:11px;font-weight:700">Kanan →</button>
       </div>
       <div class="nfa-grid-door">
-        <button id="nfa-door-cycle-btn" data-act="doorCyclePreset" style="border:1px solid #2563eb;border-radius:7px;padding:8px;background:#0c1324;color:#fff;font-weight:700;font-size:12px;text-align:left">Door: 5x (0)</button>
-        <button data-act="doorMinus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#fff;font-weight:700">-</button>
-        <button data-act="doorPlus" style="padding:8px 12px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#fff;font-weight:700">+</button>
+        <button id="nfa-door-cycle-btn" data-act="doorCyclePreset" style="border:1px solid #2563eb;border-radius:7px;padding:6px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px;text-align:left">Door: 5x (0)</button>
+        <button data-act="doorMinus" style="padding:6px 10px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#fff;font-weight:700">-</button>
+        <button data-act="doorPlus" style="padding:6px 10px;border:1px solid #2563eb;border-radius:7px;background:#0c1324;color:#fff;font-weight:700">+</button>
       </div>
       <div class="nfa-grid-2">
-        <button data-act="toggleMarkers" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Lingkaran</button>
-        <button data-act="resetTotal" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#93c5fd;font-size:11px;font-weight:700">Reset Gems</button>
+        <button data-act="toggleMarkers" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Lingkaran</button>
+        <button data-act="resetTotal" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#93c5fd;font-size:11px;font-weight:700">Reset Gems</button>
       </div>
-      <div style="background:#090d16;border:1px solid #172554;border-radius:7px;padding:6px 7px;font-size:10px;color:#e2e8f0">
+      <div style="background:#090d16;border:1px solid #172554;border-radius:7px;padding:6px 7px;font-size:10px;color:#e2e8f0;flex-shrink:0">
         <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
         <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
         <div id="nfa-drop-info" style="margin-top:2px;color:#86efac">Drop: total 0 · err —</div>
         <div id="nfa-debug" style="margin-top:2px;color:#93c5fd">Baca gems: —</div>
       </div>
-      <div id="nfa-message" style="font-size:11px;font-weight:700;color:#60a5fa"></div>
+      <div id="nfa-message" style="font-size:11px;font-weight:700;color:#60a5fa;flex-shrink:0"></div>
     </div>
     <div class="nfa-rz-right" data-rz="right" title="Tarik untuk mengubah lebar"></div>
     <div class="nfa-rz-bottom" data-rz="bottom" title="Tarik untuk mengubah tinggi"></div>
@@ -1691,6 +1687,7 @@
       const maxH = Math.max(CFG.panelMinHeightPx, vh * CFG.panelMaxHeightRatio);
       if (Number.isFinite(raw.w)) panel.style.width = `${Math.round(Math.max(CFG.panelMinWidthPx, Math.min(CFG.panelMaxWidthPx, maxW, raw.w)))}px`;
       if (!panelMinimized && Number.isFinite(raw.h) && raw.h > 0) panel.style.height = `${Math.round(Math.max(CFG.panelMinHeightPx, Math.min(maxH, raw.h)))}px`;
+      else if (!panelMinimized) panel.style.height = 'auto';
     } catch (_) {}
   }
 
