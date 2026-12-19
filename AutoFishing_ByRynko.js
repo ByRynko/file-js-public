@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.7 + Auto Drop (6s Scan + Drop Now + Bait Guard)
+// @name         Neotopia Fishing Auto V3.15.7 + Auto Drop (Metode 1: Event Emitter)
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.9-autodrop-baitguard-v6
-// @description  Auto fishing with offscreen best-bait summon on Start Auto, door-entry counter, auto drop toggle, manual Drop Now trigger, drop all fish regardless of size, and clean panel layout.
+// @version      3.15.7-m1-emitter
+// @description  Auto fishing with offscreen best-bait summon on Start Auto and CustomEvent webhook emitter.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -18,7 +18,9 @@
   if (existingStyle) existingStyle.remove();
 
   const CFG = {
-    version: '3.15.7-TM-AUTODROP',
+    version: '3.15.7-M1-EVENT',
+    eventName: 'nfa:security-alert',
+    webhookReloadDelayMs: 900,
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
@@ -161,6 +163,16 @@
     const s = String(totalSec % 60).padStart(2, '0');
     return `${m}:${s}`;
   };
+  const formatLocalDateTime = (date = new Date()) => {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    const d = String(date.getDate()).padStart(2, '0');
+    const m = months[date.getMonth()] || '';
+    const y = date.getFullYear();
+    const hh = String(date.getHours()).padStart(2, '0');
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    const ss = String(date.getSeconds()).padStart(2, '0');
+    return `${d} ${m} ${y}, ${hh}.${mm}.${ss}`;
+  };
   const rectOf = el => {
     const r = el.getBoundingClientRect();
     return {
@@ -248,6 +260,8 @@
     worldQuietSince: null,
     stopReason: '',
     reloadingPage: false,
+    webhookSending: false,
+    webhookLastStatus: 'EVENT',
     calibrationMode: null,
     calibrationMessage: '',
     castPoints: { bait: null, water: null, price: null, punch: null, door: null },
@@ -276,6 +290,121 @@
     baitSummonBusy: false
   };
 
+  function getViewportSize() {
+    const vv = window.visualViewport;
+    const vw = Math.max(1, Math.round(vv?.width || document.documentElement.clientWidth || window.innerWidth || 1));
+    const vh = Math.max(1, Math.round(vv?.height || document.documentElement.clientHeight || window.innerHeight || 1));
+    return { vw, vh };
+  }
+
+  function getDeviceSummary() {
+    const { vw, vh } = getViewportSize();
+    const ua = navigator.userAgent || '';
+    const isAndroid = /android/i.test(ua);
+    const isIOS = /iphone|ipad|ipod/i.test(ua);
+    const isMobile = isAndroid || isIOS || /mobile/i.test(ua) || vw <= 640;
+
+    const device = isAndroid
+      ? `Mobile / HP • Android (${vw}x${vh})`
+      : isIOS
+        ? `Mobile / HP • iOS (${vw}x${vh})`
+        : isMobile
+          ? `Mobile / HP (${vw}x${vh})`
+          : `Desktop (${vw}x${vh})`;
+
+    let platform = navigator.platform || 'Unknown';
+    if (isAndroid && /aarch64|arm64/i.test(ua)) platform = 'Linux arm64';
+    else if (isAndroid) platform = 'Linux armv8l';
+
+    return { device, platform };
+  }
+
+  function getAutoRuntimeMs(t = now()) {
+    const currentRunMs = state.autoRunning && state.autoRunStartedAt != null
+      ? Math.max(0, t - state.autoRunStartedAt)
+      : 0;
+    return state.autoActiveAccumMs + currentRunMs;
+  }
+
+  function getSecurityRemainingMs(t = now()) {
+    if (!state.securityEnabled || !state.autoRunning) return CFG.noGemsTimeoutMs;
+    const anchor = state.lastGemGainAt ?? t;
+    return Math.max(0, CFG.noGemsTimeoutMs - (t - anchor));
+  }
+
+  function buildSecurityEmbed({ reason = 'no_gems_timeout', testMode = false } = {}) {
+    const t = now();
+    const { device, platform } = getDeviceSummary();
+    const runtimeStr = formatRuntime(getAutoRuntimeMs(t));
+    const timeoutStr = formatCountdown(CFG.noGemsTimeoutMs);
+    const localTime = formatLocalDateTime(new Date());
+    const targetHost = (location.hostname || 'playneotopia.com').replace(/^www\./, '');
+
+    const description = testMode
+      ? `Simulasi alert keamanan: tidak ada penambahan **Gems** selama **${timeoutStr}**. Uji coba manual via CustomEvent.`
+      : `Terdeteksi kondisi error/timeout: tidak ada penambahan **Gems** selama **${timeoutStr}**. Script akan melakukan **reload halaman** otomatis.`;
+
+    return {
+      username: 'Neotopia Security Guard',
+      embeds: [
+        {
+          author: { name: '⚠️ SECURITY GUARD • RELOAD ALERT' },
+          title: testMode
+            ? '🧪 Test Webhook — AutoFishing Security Alert'
+            : '🛑 AutoFishing Berhenti — Gems Tidak Bertambah',
+          description,
+          color: testMode ? 0x3b82f6 : 0xef4444,
+          fields: [
+            { name: '📱 Perangkat', value: `\`${device}\``, inline: false },
+            { name: '⚙️ Platform', value: `\`${platform}\``, inline: false },
+            { name: '🕒 Waktu Lokal', value: `\`${localTime}\``, inline: false },
+            { name: '💎 Akumulasi Gems', value: `\`${formatNum(state.totalGems)}\``, inline: false },
+            { name: '🐟 Tangkapan', value: `\`${formatNum(state.catchCount)}\``, inline: false },
+            { name: '⏱️ Runtime', value: `\`${runtimeStr}\``, inline: false },
+            { name: '🔄 Tindakan', value: `\`${testMode ? 'Test Webhook (CustomEvent)' : 'Reload Halaman'}\``, inline: false },
+            { name: '🌐 Target Halaman', value: `[${targetHost}](${location.href})`, inline: false }
+          ],
+          footer: {
+            text: `${testMode ? 'Simulasi test webhook' : 'Alert sebelum reload'} • ${reason} • ${CFG.version}`
+          },
+          timestamp: new Date().toISOString()
+        }
+      ]
+    };
+  }
+
+  function emitWebhookEvent({ reason = 'no_gems_timeout', testMode = false } = {}) {
+    const payload = buildSecurityEmbed({ reason, testMode });
+    try {
+      window.dispatchEvent(new CustomEvent(CFG.eventName, {
+        detail: { reason, testMode, payload, sentAt: Date.now() }
+      }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  window.addEventListener('nfa:webhook-status', (ev) => {
+    const status = ev?.detail?.status;
+    if (status) {
+      state.webhookLastStatus = status;
+      requestPanelUpdate(true);
+    }
+  });
+
+  function testWebhookNow() {
+    if (state.webhookSending) return;
+    state.webhookSending = true;
+    const ok = emitWebhookEvent({ reason: 'webhook_test', testMode: true });
+    state.webhookLastStatus = ok ? 'EMITTED' : 'ERR_EVENT';
+    state.calibrationMessage = ok
+      ? 'Event webhook dikirim ke listener terpisah.'
+      : 'Gagal memancarkan event webhook.';
+    state.webhookSending = false;
+    requestPanelUpdate(true);
+  }
+
   function saveCastPoints() {
     const clean = sanitizeCastPoints(state.castPoints);
     state.castPoints = clean;
@@ -297,26 +426,6 @@
     }
     state.castPoints = merged;
     try { window.__nfaCastBackup = JSON.parse(JSON.stringify(merged)); } catch (_) {}
-  }
-
-  function getViewportSize() {
-    const vv = window.visualViewport;
-    const vw = Math.max(1, Math.round(vv?.width || document.documentElement.clientWidth || window.innerWidth || 1));
-    const vh = Math.max(1, Math.round(vv?.height || document.documentElement.clientHeight || window.innerHeight || 1));
-    return { vw, vh };
-  }
-
-  function getAutoRuntimeMs(t = now()) {
-    const currentRunMs = state.autoRunning && state.autoRunStartedAt != null
-      ? Math.max(0, t - state.autoRunStartedAt)
-      : 0;
-    return state.autoActiveAccumMs + currentRunMs;
-  }
-
-  function getSecurityRemainingMs(t = now()) {
-    if (!state.securityEnabled || !state.autoRunning) return CFG.noGemsTimeoutMs;
-    const anchor = state.lastGemGainAt ?? t;
-    return Math.max(0, CFG.noGemsTimeoutMs - (t - anchor));
   }
 
   function markCycleActivity(t = now()) {
@@ -397,13 +506,8 @@
       ? document.activeElement
       : (document.querySelector('canvas') || document.body);
     const opts = {
-      key: spec.key,
-      code: spec.code,
-      keyCode: spec.keyCode,
-      which: spec.keyCode,
-      bubbles: true,
-      cancelable: true,
-      composed: true
+      key: spec.key, code: spec.code, keyCode: spec.keyCode, which: spec.keyCode,
+      bubbles: true, cancelable: true, composed: true
     };
     try {
       target.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', opts));
@@ -787,7 +891,7 @@
     state.reloadingPage = true;
     clearDropTimer();
     saveCastPoints();
-    state.calibrationMessage = `Melakukan refresh halaman (${reason})...`;
+    state.calibrationMessage = `Mengirim event webhook & reload (${reason})...`;
     try {
       if (state.autoHeld) attemptAutoRelease();
       releaseAllArrowKeys();
@@ -799,9 +903,12 @@
       if (typeof catchTimer !== 'undefined') clearInterval(catchTimer);
     } catch (_) {}
     requestPanelUpdate(true);
-    setTimeout(() => {
+
+    emitWebhookEvent({ reason, testMode: false });
+    const doReload = () => {
       try { window.location.reload(); } catch (_) { window.location.href = window.location.href; }
-    }, 120);
+    };
+    setTimeout(doReload, CFG.webhookReloadDelayMs);
   }
 
   function enforceNoGemsSafety(t = now()) {
@@ -924,7 +1031,6 @@
     if (t - state.lastCycleActivityAt >= CFG.stallRecastTimeoutMs) recoverToCast('stall_2m', t);
   }
 
-  // --- Bait & Fish Helpers (Drop semua ikan tanpa membedakan ukuran + summon bait terbaik) ---
   function isBaitName(name) {
     const low = String(name || '').toLowerCase();
     if (FISH_KEYWORDS.some(k => low.includes(k))) return false;
@@ -996,7 +1102,7 @@
   }
 
   function getItemMeta(img) {
-    const container = img.closest('button, [role="button"], [data-testid], li, .slot, [class*="slot" i]') || img;
+    const container = img.closest('button, [role="button"], [data-testid], [draggable="true"], li, .slot, [class*="slot" i]') || img;
     const src = img.currentSrc || img.getAttribute('src') || '';
     const rawName = [
       img.getAttribute('alt') || '',
@@ -1514,7 +1620,7 @@
   }
 
   function trackFrame() {
-    if (!state.autoRunning || state.dropRunning || state.baitSummonBusy || state.autoPhase === 'drop_scan_wait' || state.autoPhase === 'summoning_bait') return;
+    if (!state.autoRunning || state.dropRunning || state.baitSummonBusy || state.autoPhase === 'drop_scan_wait' || state.autoPhase === 'dropping_fish' || state.autoPhase === 'summoning_bait') return;
     const t = now(), reel = findReel();
     if (!reel) {
       state.reel = null; state.fishTrack = null; state.boxTrack = null; state.motionVelocityHistory = [];
@@ -1699,7 +1805,10 @@
         <button data-act="dropDoorMinus" style="padding:6px 10px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">-</button>
         <button data-act="dropDoorPlus" style="padding:6px 10px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">+</button>
       </div>
-      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:5px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
+      <div class="nfa-grid-2">
+        <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:5px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
+        <button id="nfa-webhook-test-btn" data-act="testWebhook" style="border:1px solid #f97316;border-radius:7px;padding:5px 8px;background:#27130a;color:#fdba74;font-weight:700;font-size:11px">Test Webhook</button>
+      </div>
       <div class="nfa-grid-3 nfa-cal-row">
         <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Umpan</button>
         <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Air</button>
@@ -1726,6 +1835,7 @@
         <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
         <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
         <div id="nfa-drop-info" style="margin-top:2px;color:#86efac">Drop: total 0 · scan 0 · err —</div>
+        <div id="nfa-webhook-info" style="margin-top:2px;color:#fdba74">Webhook: EVENT</div>
         <div id="nfa-debug" style="margin-top:2px;color:#93c5fd">Baca gems: —</div>
       </div>
       <div id="nfa-message" style="font-size:11px;font-weight:700;color:#60a5fa;flex-shrink:0"></div>
@@ -1757,12 +1867,14 @@
   const dropNowBtn = panel.querySelector('#nfa-drop-now-btn');
   const dropDoorBtn = panel.querySelector('#nfa-drop-door-btn');
   const secBtn = panel.querySelector('[data-act="securityToggle"]');
+  const webhookTestBtn = panel.querySelector('#nfa-webhook-test-btn');
   const miniGemsEl = panel.querySelector('#nfa-mini-gems'), miniRuntimeEl = panel.querySelector('#nfa-mini-runtime');
   const actionEl = panel.querySelector('#nfa-action'), totalGemsEl = panel.querySelector('#nfa-total-gems');
   const gemsMetaEl = panel.querySelector('#nfa-gems-meta'), lastGemsEl = panel.querySelector('#nfa-last-gems');
   const walkModeBtn = panel.querySelector('#nfa-walk-mode-btn');
   const doorBtn = panel.querySelector('#nfa-door-cycle-btn'), calEl = panel.querySelector('#nfa-cal');
   const phaseEl = panel.querySelector('#nfa-phase'), dropInfoEl = panel.querySelector('#nfa-drop-info');
+  const webhookInfoEl = panel.querySelector('#nfa-webhook-info');
   const debugEl = panel.querySelector('#nfa-debug'), messageEl = panel.querySelector('#nfa-message');
   const DOOR_PRESETS = [0, 3, 5, 8, 10, 15];
   const DROP_DOOR_PRESETS = [0, 1, 2, 3, 5, 8, 10];
@@ -1825,6 +1937,7 @@
       if (act === 'dropDoorMinus') setDropDoorThreshold(state.dropDoorThreshold - 1);
       if (act === 'dropDoorPlus') setDropDoorThreshold(state.dropDoorThreshold + 1);
       if (act === 'securityToggle') toggleSecurity();
+      if (act === 'testWebhook') testWebhookNow();
       if (act === 'calBait') { state.calibrationMode = 'bait'; state.calibrationMessage = 'Ketuk posisi umpan (fallback scan).'; }
       if (act === 'calWater') { state.calibrationMode = 'water'; state.calibrationMessage = 'Ketuk area air.'; }
       if (act === 'calPrice') { state.calibrationMode = 'price'; state.calibrationMessage = 'Ketuk area gems.'; }
@@ -1914,6 +2027,10 @@
         : `Drop Door: OFF (${state.doorsSinceDrop})`;
     }
     if (secBtn) secBtn.textContent = state.securityEnabled ? `Sec: ON (${formatCountdown(getSecurityRemainingMs(t))})` : 'Sec: OFF';
+    if (webhookTestBtn) {
+      webhookTestBtn.textContent = state.webhookSending ? 'Sending...' : 'Test Webhook';
+      webhookTestBtn.disabled = state.webhookSending;
+    }
     if (walkModeBtn) walkModeBtn.textContent = state.walkMode === 'patrol' ? `Walk: ${state.walkDir.toUpperCase()}` : 'Walk: OFF';
     actionEl.textContent = state.reloadingPage ? 'RELOADING' : (state.dropRunning ? 'DROPPING' : (state.baitSummonBusy ? 'SUMMON_BAIT' : (state.autoRunning ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase()) : 'IDLE')));
     const avg = state.catchCount > 0 ? Math.round(state.totalGems / state.catchCount) : 0;
@@ -1924,6 +2041,7 @@
     calEl.textContent = `Kalibrasi: U ${isValidPoint(state.castPoints.bait) ? 'OK' : state.scanSource.bait} · A ${isValidPoint(state.castPoints.water) ? 'OK' : 'belum'} · G ${isValidPoint(state.castPoints.price) ? 'OK' : 'belum'} · K ${isValidPoint(state.castPoints.punch) ? 'OK' : 'belum'} · P ${isValidPoint(state.castPoints.door) ? 'OK' : 'belum'}`;
     phaseEl.textContent = `Fase: ${state.autoPhase} · doorIn=${state.doorEntriesTotal} · rec=${state.recoveryCount}`;
     if (dropInfoEl) dropInfoEl.textContent = `Drop: total ${state.dropDroppedTotal} · scan ${state.dropLastScanCount} · err ${state.dropLastError || '—'}`;
+    if (webhookInfoEl) webhookInfoEl.textContent = `Webhook: ${state.webhookLastStatus}`;
     debugEl.textContent = isValidPoint(state.castPoints.price) ? `Baca gems: ${state.debug.rawPrice ?? '—'} -> ${state.debug.price != null ? formatNum(state.debug.price) : '—'}` : 'Baca gems: area gems belum dikalibrasi';
     messageEl.textContent = state.calibrationMessage || (state.autoRunning ? '' : (state.stopReason ? `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}` : ''));
     applyPanelAntiOverlap();
