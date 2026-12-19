@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Neotopia Fishing Auto V3.15.7 + Auto Drop (6s Scan + Drop Now + Bait Guard)
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.9-autodrop-baitguard-v3
-// @description  Auto fishing with door-entry counter, auto drop toggle, manual Drop Now trigger, offscreen bait click without dropping, non-blocking hotbar bait check, and clean panel layout.
+// @version      3.15.7-tm.9-autodrop-baitguard-v4
+// @description  Auto fishing with door-entry counter, auto drop toggle, manual Drop Now trigger, offscreen bait click without dropping, non-blocking hotbar bait check, drop all fish regardless of size, and clean panel layout.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -127,8 +127,9 @@
   ];
 
   const FISH_KEYWORDS = [
-    'fish', 'discus', 'tetra', 'goby', 'darter', 'perch', 'veiltail',
-    'arowana', 'salmon', 'carp', 'bass', 'trout', 'eel', 'ray', 'shark'
+    'fish', 'lanternfish', 'discus', 'tetra', 'goby', 'darter', 'perch', 'veiltail',
+    'arowana', 'salmon', 'carp', 'bass', 'trout', 'eel', 'ray', 'shark',
+    'moonveil', 'sunstripe', 'pebbleback', 'aurora'
   ];
 
   const BAIT_KEYWORDS = /\b(eclips\w*|prism\w*|glimme\w*|river\w*|bait|grub|worm|lure|umpan|tackle)\b/i;
@@ -897,18 +898,18 @@
     if (t - state.lastCycleActivityAt >= CFG.stallRecastTimeoutMs) recoverToCast('stall_2m', t);
   }
 
-  // --- Auto Drop Helpers ---
-  function isFishOffscreenName(name) {
-    const low = String(name || '').toLowerCase();
-    if (EXCLUDE_FISH_KEYWORDS.some(k => low.includes(k))) return false;
-    if (FISH_KEYWORDS.some(k => low.includes(k))) return true;
-    return /\b(small|medium|large|perfect|rare|common)\b/i.test(low);
-  }
-
+  // --- Auto Drop Helpers (Drop semua ikan tanpa membedakan ukuran) ---
   function isBaitName(name) {
     const low = String(name || '').toLowerCase();
     if (FISH_KEYWORDS.some(k => low.includes(k))) return false;
     return BAIT_KEYWORDS.test(low);
+  }
+
+  function isFishOffscreenName(name) {
+    const low = String(name || '').toLowerCase();
+    if (EXCLUDE_FISH_KEYWORDS.some(k => low.includes(k))) return false;
+    if (isBaitName(low)) return false;
+    return FISH_KEYWORDS.some(k => low.includes(k));
   }
 
   function getAssetKey(img) {
@@ -1079,7 +1080,7 @@
 
       if (!hasHotbarBait()) {
         state.dropLastError = '';
-        state.calibrationMessage = 'Bait belum di hotbar (sudah dicoba munculkan tanpa drop) -> lanjut drop ikan.';
+        state.calibrationMessage = 'Bait belum di hotbar (sudah dicoba munculkan tanpa drop) -> lanjut drop semua ikan.';
         requestPanelUpdate(true);
       }
 
