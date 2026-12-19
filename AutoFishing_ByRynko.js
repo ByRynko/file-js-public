@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.7 - TM Bait Scan + Cal Door + Reset
+// @name         Neotopia Fishing Auto V3.15.7 - TM Bait Scan + Cal Door + Stable Markers
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.8-baitscan-caldoor-reset
-// @description  Auto fishing Tampermonkey userscript with rarity-based bait scan, calibrated punch/door entry, reset all calibration button, ArrowLeft/ArrowRight walk, and anti-overlap panel.
+// @version      3.15.7-tm.9-stable-markers
+// @description  Auto fishing Tampermonkey userscript with rarity-based bait scan, calibrated punch/door entry, persistent non-disappearing calibration markers, reset all calibration, ArrowLeft/ArrowRight walk, and anti-overlap panel.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -18,7 +18,7 @@
   if (existingStyle) existingStyle.remove();
 
   const CFG = {
-    version: '3.15.7-TM-BAITSCAN-CALDOOR',
+    version: '3.15.7-TM-STABLE-CAL',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
@@ -78,6 +78,8 @@
     walkPulseMs: 180,
     walkIntervalMs: 1400
   };
+
+  const CAL_KEYS = ['bait', 'water', 'price', 'punch', 'door'];
 
   const STOP_LABELS = {
     no_gems_timeout: 'keamanan aktif: tidak ada penambahan gems selama 10 menit (refresh halaman)',
@@ -160,6 +162,28 @@
     return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
   }
 
+  function isValidPoint(pt) {
+    return Boolean(
+      pt &&
+      typeof pt === 'object' &&
+      Number.isFinite(pt.x) &&
+      Number.isFinite(pt.y) &&
+      pt.x >= 0 && pt.x <= 1 &&
+      pt.y >= 0 && pt.y <= 1
+    );
+  }
+
+  function sanitizeCastPoints(raw) {
+    const out = { bait: null, water: null, price: null, punch: null, door: null };
+    if (!raw || typeof raw !== 'object') return out;
+    for (const k of CAL_KEYS) {
+      if (isValidPoint(raw[k])) {
+        out[k] = { x: clamp01(raw[k].x), y: clamp01(raw[k].y) };
+      }
+    }
+    return out;
+  }
+
   const state = {
     autoRunning: false,
     autoRunStartedAt: null,
@@ -217,6 +241,29 @@
     lastPanelRenderAt: 0
   };
 
+  function saveCastPoints() {
+    const clean = sanitizeCastPoints(state.castPoints);
+    state.castPoints = clean;
+    try { window.__nfaCastBackup = JSON.parse(JSON.stringify(clean)); } catch (_) {}
+    try { localStorage.setItem(CFG.castStorageKey, JSON.stringify(clean)); } catch (_) {}
+  }
+
+  function loadCastPoints() {
+    let fromStorage = null;
+    try {
+      const raw = localStorage.getItem(CFG.castStorageKey);
+      if (raw) fromStorage = sanitizeCastPoints(JSON.parse(raw));
+    } catch (_) {}
+
+    const fromBackup = sanitizeCastPoints(window.__nfaCastBackup);
+    const merged = { bait: null, water: null, price: null, punch: null, door: null };
+    for (const k of CAL_KEYS) {
+      merged[k] = fromStorage?.[k] || fromBackup[k] || null;
+    }
+    state.castPoints = merged;
+    try { window.__nfaCastBackup = JSON.parse(JSON.stringify(merged)); } catch (_) {}
+  }
+
   function getViewportSize() {
     const vv = window.visualViewport;
     const vw = Math.max(1, Math.round(vv?.width || document.documentElement.clientWidth || window.innerWidth || 1));
@@ -241,14 +288,7 @@
     state.lastCycleActivityAt = t;
   }
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(CFG.castStorageKey) || '{}');
-    for (const k of ['bait', 'water', 'price', 'punch', 'door']) {
-      if (saved[k] && Number.isFinite(saved[k].x) && Number.isFinite(saved[k].y)) {
-        state.castPoints[k] = saved[k];
-      }
-    }
-  } catch (_) {}
+  loadCastPoints();
   try { state.markersHidden = localStorage.getItem(CFG.markersHiddenKey) === '1'; } catch (_) {}
   try {
     const rawCycles = Number(localStorage.getItem(CFG.doorCyclesStorageKey));
@@ -513,7 +553,7 @@
 
     if (!collected.size) return null;
     const candidates = [...collected];
-    const calPt = state.castPoints.bait
+    const calPt = isValidPoint(state.castPoints.bait)
       ? { x: state.castPoints.bait.x * vw, y: state.castPoints.bait.y * vh }
       : null;
 
@@ -611,6 +651,7 @@
   function triggerPageReload(reason = 'no_gems_timeout') {
     if (state.reloadingPage) return;
     state.reloadingPage = true;
+    saveCastPoints();
     state.calibrationMessage = `Melakukan refresh halaman (${reason})...`;
     try {
       if (state.autoHeld) attemptAutoRelease();
@@ -675,8 +716,12 @@
       state.scanSource.bait = 'cal';
     }
     if (which === 'punch') state.scanSource.punch = 'cal';
-    const p = state.castPoints[which];
-    if (!p) return null;
+    let p = state.castPoints[which];
+    if (!isValidPoint(p)) {
+      loadCastPoints();
+      p = state.castPoints[which];
+    }
+    if (!isValidPoint(p)) return null;
     const { vw, vh } = getViewportSize();
     return {
       x: Math.round(p.x * vw),
@@ -685,14 +730,15 @@
   }
 
   function hasPointFor(which) {
-    if (which === 'bait') return Boolean(state.castPoints.bait || scanPointPx('bait'));
-    return Boolean(state.castPoints[which]);
+    if (which === 'bait') return Boolean(isValidPoint(state.castPoints.bait) || scanPointPx('bait'));
+    return isValidPoint(state.castPoints[which]);
   }
 
   function resetAllCalibration() {
     state.calibrationMode = null;
     state.castPoints = { bait: null, water: null, price: null, punch: null, door: null };
     state.scanSource.punch = 'cal';
+    try { delete window.__nfaCastBackup; } catch (_) {}
     try { localStorage.removeItem(CFG.castStorageKey); } catch (_) {}
     renderCalibrationMarkers();
     state.calibrationMessage = 'Semua kalibrasi (U, A, G, K, P) telah direset.';
@@ -822,7 +868,7 @@
   }
 
   function scanCatch() {
-    if (!state.castPoints.price) return;
+    if (!isValidPoint(state.castPoints.price)) return;
     const { raw, gems } = readGemsAtPoint();
     state.debug = { rawPrice: raw, price: gems };
     const readable = gems != null && gems > 0;
@@ -906,7 +952,7 @@
       if ((elapsed >= CFG.postCatchDelayMs && absentLongEnough && !state.reel && !findReel()) || elapsed >= 12000) {
         resetCycleTracking();
         if (state.doorAfterCatches > 0 && state.catchesSinceDoor >= state.doorAfterCatches) {
-          if (!state.castPoints.punch || !state.castPoints.door) {
+          if (!isValidPoint(state.castPoints.punch) || !isValidPoint(state.castPoints.door)) {
             state.catchesSinceDoor = 0;
             state.calibrationMessage = 'Punch/Door belum dikalibrasi -> lanjut cast.';
             phaseSet('casting_bait');
@@ -919,7 +965,7 @@
       return;
     }
     if (state.autoPhase === 'punching_door' && elapsed >= 120) {
-      if (!state.castPoints.punch || !state.castPoints.door) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
+      if (!isValidPoint(state.castPoints.punch) || !isValidPoint(state.castPoints.door)) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
       const punchPt = calibratedPoint('punch');
       const ok = dispatchTapAt(punchPt);
       logDoorSequence('punching_door', punchPt, ok);
@@ -927,7 +973,7 @@
       state.dispatchRetryCount = 0; state.doorSequenceAttempts++; state.doorLastSequenceAt = t; phaseSet('tapping_door'); return;
     }
     if (state.autoPhase === 'tapping_door' && elapsed >= CFG.doorTapGapMs) {
-      if (!state.castPoints.door) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
+      if (!isValidPoint(state.castPoints.door)) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
       const doorPt = calibratedPoint('door');
       const ok = dispatchTapAt(doorPt);
       logDoorSequence('tapping_door', doorPt, ok);
@@ -1068,14 +1114,24 @@
     for (const spec of MARKER_SPECS) {
       let marker = calibrationMarkers[spec.key];
       const point = state.castPoints[spec.key];
-      if (!point || state.markersHidden) { if (marker) marker.style.display = 'none'; continue; }
-      if (!marker) {
-        marker = document.createElement('div');
-        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid #ffffff;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#05070c;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
-        marker.textContent = spec.label; marker.style.background = spec.color;
-        document.documentElement.appendChild(marker); calibrationMarkers[spec.key] = marker;
+      if (!isValidPoint(point) || state.markersHidden) {
+        if (marker) marker.style.display = 'none';
+        continue;
       }
-      marker.style.left = (point.x * vw) + 'px'; marker.style.top = (point.y * vh) + 'px'; marker.style.display = 'flex';
+      if (!marker || !marker.isConnected) {
+        marker = document.createElement('div');
+        marker.setAttribute('data-nfa-marker', spec.key);
+        marker.style.cssText = 'position:fixed;width:20px;height:20px;box-sizing:border-box;border:2px solid #ffffff;border-radius:50%;display:flex;align-items:center;justify-content:center;font:bold 10px/1 Arial,sans-serif;color:#05070c;pointer-events:none;z-index:2147483646;transform:translate(-50%,-50%);';
+        marker.textContent = spec.label;
+        marker.style.background = spec.color;
+        document.documentElement.appendChild(marker);
+        calibrationMarkers[spec.key] = marker;
+      }
+      marker.style.left = (point.x * vw) + 'px';
+      marker.style.top = (point.y * vh) + 'px';
+      marker.style.display = 'flex';
+      marker.style.opacity = '1';
+      marker.style.visibility = 'visible';
     }
   }
 
@@ -1158,11 +1214,12 @@
   `;
 
   function onPointerDown(e) {
-    if (state.autoDispatching || !state.calibrationMode || panel.contains(e.target)) return;
+    if (!e.isTrusted || state.autoDispatching || !state.calibrationMode || panel.contains(e.target)) return;
     const { vw, vh } = getViewportSize();
     const mode = state.calibrationMode;
+    if (!CAL_KEYS.includes(mode)) return;
     state.castPoints[mode] = { x: clamp01(e.clientX / vw), y: clamp01(e.clientY / vh) };
-    try { localStorage.setItem(CFG.castStorageKey, JSON.stringify(state.castPoints)); } catch (_) {}
+    saveCastPoints();
     renderCalibrationMarkers();
     state.calibrationMessage = `Posisi ${CAL_LABELS[mode] || mode} tersimpan.`;
     state.calibrationMode = null;
@@ -1303,6 +1360,7 @@
   function updatePanel() {
     const t = now();
     state.lastPanelRenderAt = t;
+    renderCalibrationMarkers();
     badgeEl.textContent = state.reloadingPage ? 'RELOAD' : (state.autoRunning ? 'ON' : 'OFF');
     autoToggleBtns.forEach(btn => { btn.textContent = state.autoRunning ? 'Stop Auto' : 'Start Auto'; });
     miniGemsEl.textContent = `${formatNum(state.totalGems)} Gems`;
@@ -1316,9 +1374,9 @@
     gemsMetaEl.textContent = `${formatNum(state.catchCount)} tangkapan · avg ${formatNum(avg)}`;
     lastGemsEl.textContent = state.lastGems != null ? `Terakhir: +${formatNum(state.lastGems)}` : 'Terakhir: —';
     if (doorBtn) doorBtn.textContent = state.doorAfterCatches > 0 ? `Door: ${state.doorAfterCatches}x (${state.catchesSinceDoor})` : `Door: OFF (${state.catchesSinceDoor})`;
-    calEl.textContent = `Kalibrasi: U ${state.castPoints.bait ? 'OK' : state.scanSource.bait} · A ${state.castPoints.water ? 'OK' : 'belum'} · G ${state.castPoints.price ? 'OK' : 'belum'} · K ${state.castPoints.punch ? 'OK' : 'belum'} · P ${state.castPoints.door ? 'OK' : 'belum'}`;
+    calEl.textContent = `Kalibrasi: U ${isValidPoint(state.castPoints.bait) ? 'OK' : state.scanSource.bait} · A ${isValidPoint(state.castPoints.water) ? 'OK' : 'belum'} · G ${isValidPoint(state.castPoints.price) ? 'OK' : 'belum'} · K ${isValidPoint(state.castPoints.punch) ? 'OK' : 'belum'} · P ${isValidPoint(state.castPoints.door) ? 'OK' : 'belum'}`;
     phaseEl.textContent = `Fase: ${state.autoPhase} · recover=${state.recoveryCount}`;
-    debugEl.textContent = state.castPoints.price ? `Baca gems: ${state.debug.rawPrice ?? '—'} -> ${state.debug.price != null ? formatNum(state.debug.price) : '—'}` : 'Baca gems: area gems belum dikalibrasi';
+    debugEl.textContent = isValidPoint(state.castPoints.price) ? `Baca gems: ${state.debug.rawPrice ?? '—'} -> ${state.debug.price != null ? formatNum(state.debug.price) : '—'}` : 'Baca gems: area gems belum dikalibrasi';
     messageEl.textContent = state.calibrationMessage || (state.autoRunning ? '' : (state.stopReason ? `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}` : ''));
     applyPanelAntiOverlap();
   }
@@ -1331,8 +1389,20 @@
     applyPanelAntiOverlap();
   };
 
+  const onVisibilityOrShow = () => {
+    if (document.visibilityState === 'hidden') {
+      saveCastPoints();
+      return;
+    }
+    loadCastPoints();
+    renderCalibrationMarkers();
+    requestPanelUpdate(true);
+  };
+
   window.addEventListener('resize', onViewportChange, { passive: true });
   window.visualViewport?.addEventListener('resize', onViewportChange, { passive: true });
+  document.addEventListener('visibilitychange', onVisibilityOrShow);
+  window.addEventListener('pageshow', onVisibilityOrShow);
   renderCalibrationMarkers();
   applySavedPanelSize();
   updatePanel();
@@ -1342,11 +1412,14 @@
   const catchTimer = setInterval(scanCatch, CFG.catchScanIntervalMs);
 
   const cleanup = () => {
+    saveCastPoints();
     stopAuto('manual_stop');
     clearInterval(watchdogTimer);
     clearInterval(loopTimer);
     clearInterval(catchTimer);
     document.removeEventListener('pointerdown', onPointerDown, true);
+    document.removeEventListener('visibilitychange', onVisibilityOrShow);
+    window.removeEventListener('pageshow', onVisibilityOrShow);
     window.removeEventListener('resize', onViewportChange);
     window.visualViewport?.removeEventListener('resize', onViewportChange);
   };
