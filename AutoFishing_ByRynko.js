@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.7 - TM Bait Scan + Cal Door + Stable Markers
+// @name         Neotopia Fishing Auto V3.15.7 + Auto Drop (6s Scan + Drop Now + Bait Guard)
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.9-stable-markers
-// @description  Auto fishing Tampermonkey userscript with rarity-based bait scan, calibrated punch/door entry, persistent non-disappearing calibration markers, reset all calibration, ArrowLeft/ArrowRight walk, and anti-overlap panel.
+// @version      3.15.7-tm.9-autodrop-baitguard-v2
+// @description  Auto fishing with door-entry counter, auto drop toggle, manual Drop Now trigger, offscreen bait click without dropping, non-blocking hotbar bait check, and force-resume fishing on drop error.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -18,10 +18,12 @@
   if (existingStyle) existingStyle.remove();
 
   const CFG = {
-    version: '3.15.7-TM-STABLE-CAL',
+    version: '3.15.7-TM-AUTODROP',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
+    dropEnabledStorageKey: 'nfa-drop-enabled',
+    dropDoorThresholdStorageKey: 'nfa-drop-door-threshold',
     securityEnabledKey: 'nfa-security-enabled',
     panelSizeStorageKey: 'nfa-panel-size',
     panelMinWidthPx: 190,
@@ -76,7 +78,17 @@
     catchEndGapMs: 1200,
     gemsSearchRadiusPx: 48,
     walkPulseMs: 180,
-    walkIntervalMs: 1400
+    walkIntervalMs: 1400,
+    // Auto Drop pacing
+    dropScanDelayMs: 6000,
+    dropAfterScrollMs: 260,
+    dropAfterSummonTapMs: 300,
+    dropBeforeHoldMs: 260,
+    dropHoldMs: 720,
+    dropAfterSheetOpenMs: 320,
+    dropAfterActionMs: 320,
+    dropBetweenCyclesMs: 650,
+    dropMaxItemsPerRun: 80
   };
 
   const CAL_KEYS = ['bait', 'water', 'price', 'punch', 'door'];
@@ -88,7 +100,6 @@
     bite_tap_failed: 'gagal mengetuk prompt gigitan (pemulihan otomatis)'
   };
 
-  // Urutan rarity bait: River < Glimme < Prism < Eclips
   const BAIT_PRIORITY = [
     { name: 'eclips', score: 4, pattern: /eclips/i },
     { name: 'prism', score: 3, pattern: /prism/i },
@@ -96,7 +107,6 @@
     { name: 'river', score: 1, pattern: /river/i }
   ];
 
-  // Scan hanya untuk bait; punch & door selalu memakai kalibrasi manual
   const SCAN_RULES = {
     bait: {
       selectors: [
@@ -111,12 +121,26 @@
     }
   };
 
+  const EXCLUDE_FISH_KEYWORDS = [
+    'grub', 'bait', 'worm', 'lure', 'rod', 'wall mount', 'mount',
+    'menu.png', 'store.png', 'market.png', 'social.png', 'phone.png', 'chat.png',
+    'neotokens', 'punch-fist'
+  ];
+
+  const FISH_KEYWORDS = [
+    'fish', 'discus', 'tetra', 'goby', 'darter', 'perch', 'veiltail',
+    'arowana', 'salmon', 'carp', 'bass', 'trout', 'eel', 'ray', 'shark'
+  ];
+
+  const BAIT_KEYWORDS = /\b(eclips\w*|prism\w*|glimme\w*|river\w*|bait|grub|worm|lure|umpan|tackle)\b/i;
+
   const ARROW_KEYS = {
     left: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
     right: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 }
   };
 
   const now = () => performance.now();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const round = (n, d = 2) => Number.isFinite(n) ? Number(n.toFixed(d)) : null;
   const clamp01 = v => Math.max(0, Math.min(1, v));
   const ema = (prev, raw) => raw == null ? prev : (prev == null ? raw : CFG.velocityAlpha * raw + (1 - CFG.velocityAlpha) * prev);
@@ -216,6 +240,8 @@
     autoPhaseStartedAt: 0,
     doorAfterCatches: 5,
     catchesSinceDoor: 0,
+    doorEntriesTotal: 0,
+    doorsSinceDrop: 0,
     doorSequenceAttempts: 0,
     doorLastSequenceAt: 0,
     worldWaitStartedAt: 0,
@@ -238,7 +264,15 @@
     totalGems: 0,
     debug: { rawPrice: null, price: null },
     markersHidden: false,
-    lastPanelRenderAt: 0
+    lastPanelRenderAt: 0,
+    // Auto Drop state
+    dropEnabled: true,
+    dropDoorThreshold: 3, // 0 = off; sama seperti kontrol door
+    dropScanTimer: null,
+    dropGeneration: 0,
+    dropRunning: false,
+    dropDroppedTotal: 0,
+    dropLastError: ''
   };
 
   function saveCastPoints() {
@@ -295,10 +329,48 @@
     if (Number.isFinite(rawCycles) && rawCycles >= 0) state.doorAfterCatches = Math.floor(rawCycles);
   } catch (_) {}
   try {
+    const rawDropEn = localStorage.getItem(CFG.dropEnabledStorageKey);
+    if (rawDropEn === '0') state.dropEnabled = false;
+    else if (rawDropEn === '1') state.dropEnabled = true;
+  } catch (_) {}
+  try {
+    const rawDropTh = Number(localStorage.getItem(CFG.dropDoorThresholdStorageKey));
+    if (Number.isFinite(rawDropTh) && rawDropTh >= 0) state.dropDoorThreshold = Math.floor(rawDropTh);
+  } catch (_) {}
+  try {
     const rawSec = localStorage.getItem(CFG.securityEnabledKey);
     if (rawSec === '0') state.securityEnabled = false;
     else if (rawSec === '1') state.securityEnabled = true;
   } catch (_) {}
+
+  function clearDropTimer() {
+    state.dropGeneration++;
+    if (state.dropScanTimer) {
+      clearTimeout(state.dropScanTimer);
+      state.dropScanTimer = null;
+    }
+  }
+
+  function forceResumeFishing(reason, t = now()) {
+    clearDropTimer();
+    state.dropRunning = false;
+    if (reason) state.dropLastError = reason;
+    if (!state.autoRunning) {
+      state.autoPhase = 'off';
+      requestPanelUpdate(true);
+      return;
+    }
+    if (state.autoHeld) attemptAutoRelease();
+    releaseAllArrowKeys();
+    resetCycleTracking();
+    state.doorSequenceAttempts = 0;
+    state.worldWaitStartedAt = 0;
+    state.worldQuietSince = null;
+    state.lastGemGainAt = Math.max(state.lastGemGainAt ?? t, t);
+    markCycleActivity(t);
+    if (reason) state.calibrationMessage = `Drop gagal (${reason}) -> paksa lanjut fishing.`;
+    phaseSet('casting_bait');
+  }
 
   function isTypingInField() {
     const el = document.activeElement;
@@ -633,6 +705,42 @@
     return true;
   }
 
+  function dispatchTapTarget(target, x, y) {
+    if (!target || !target.isConnected || panel.contains(target)) return false;
+    state.autoDispatching = true;
+    try {
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 73, pointerType: 'touch', isPrimary: true, pressure: 0.5 }));
+      target.dispatchEvent(new MouseEvent('mousedown', opts));
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 73, pointerType: 'touch', isPrimary: true, buttons: 0, pressure: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+      target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0, detail: 1 }));
+    } catch (_) {
+      return false;
+    } finally {
+      state.autoDispatching = false;
+    }
+    return true;
+  }
+
+  async function dispatchHoldTarget(target, x, y, holdMs) {
+    if (!target || !target.isConnected || panel.contains(target)) return false;
+    state.autoDispatching = true;
+    try {
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, buttons: 1 };
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 74, pointerType: 'touch', isPrimary: true, pressure: 0.5 }));
+      target.dispatchEvent(new MouseEvent('mousedown', opts));
+      await sleep(holdMs);
+      if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 74, pointerType: 'touch', isPrimary: true, buttons: 0, pressure: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      state.autoDispatching = false;
+    }
+  }
+
   function attemptAutoRelease() {
     if (!state.autoHeld) return true;
     const ok = dispatchPointer(false);
@@ -644,6 +752,7 @@
   }
 
   function enforceHoldSafety() {
+    if (state.dropRunning) return;
     if (!state.autoHeld || state.autoHoldStartedAt == null) return;
     if (now() - state.autoHoldStartedAt >= CFG.autoMaxHoldMs) attemptAutoRelease();
   }
@@ -651,6 +760,7 @@
   function triggerPageReload(reason = 'no_gems_timeout') {
     if (state.reloadingPage) return;
     state.reloadingPage = true;
+    clearDropTimer();
     saveCastPoints();
     state.calibrationMessage = `Melakukan refresh halaman (${reason})...`;
     try {
@@ -670,7 +780,7 @@
   }
 
   function enforceNoGemsSafety(t = now()) {
-    if (!state.autoRunning || !state.securityEnabled || state.reloadingPage) return;
+    if (!state.autoRunning || !state.securityEnabled || state.reloadingPage || state.dropRunning || state.autoPhase === 'drop_scan_wait') return;
     if (state.lastGemGainAt == null) state.lastGemGainAt = t;
     if (t - state.lastGemGainAt >= CFG.noGemsTimeoutMs) {
       stopAuto('no_gems_timeout');
@@ -729,11 +839,6 @@
     };
   }
 
-  function hasPointFor(which) {
-    if (which === 'bait') return Boolean(isValidPoint(state.castPoints.bait) || scanPointPx('bait'));
-    return isValidPoint(state.castPoints[which]);
-  }
-
   function resetAllCalibration() {
     state.calibrationMode = null;
     state.castPoints = { bait: null, water: null, price: null, punch: null, door: null };
@@ -789,9 +894,293 @@
   }
 
   function enforceStallRecastSafety(t = now()) {
-    if (!state.autoRunning) return;
+    if (!state.autoRunning || state.dropRunning || state.autoPhase === 'drop_scan_wait') return;
     if (state.lastCycleActivityAt == null) state.lastCycleActivityAt = t;
     if (t - state.lastCycleActivityAt >= CFG.stallRecastTimeoutMs) recoverToCast('stall_2m', t);
+  }
+
+  // --- Auto Drop Helpers ---
+  function isFishOffscreenName(name) {
+    const low = String(name || '').toLowerCase();
+    if (EXCLUDE_FISH_KEYWORDS.some(k => low.includes(k))) return false;
+    if (FISH_KEYWORDS.some(k => low.includes(k))) return true;
+    return /\b(small|medium|large|perfect|rare|common)\b/i.test(low);
+  }
+
+  function isBaitName(name) {
+    const low = String(name || '').toLowerCase();
+    if (FISH_KEYWORDS.some(k => low.includes(k))) return false;
+    return BAIT_KEYWORDS.test(low);
+  }
+
+  function getAssetKey(img) {
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (src.startsWith('data:')) {
+      const b64 = src.split(',')[1] || '';
+      return `data:${b64.slice(0, 24)}:${b64.length}`;
+    }
+    return (src.split('/').pop()?.split('?')[0] || src).slice(0, 48);
+  }
+
+  function computeImageFingerprint(img) {
+    const assetKey = getAssetKey(img);
+    try {
+      if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) {
+        return { key: assetKey, hash: null };
+      }
+      const c = document.createElement('canvas');
+      c.width = 8;
+      c.height = 8;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { key: assetKey, hash: null };
+      ctx.drawImage(img, 0, 0, 8, 8);
+      const data = ctx.getImageData(0, 0, 8, 8).data;
+      const lum = [];
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const alpha = data[i + 3] / 255;
+        const y = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) * alpha;
+        lum.push(y);
+        sum += y;
+      }
+      const avg = sum / lum.length;
+      return { key: assetKey, hash: lum.map(v => (v >= avg ? '1' : '0')).join('') };
+    } catch (_) {
+      return { key: assetKey, hash: null };
+    }
+  }
+
+  function hammingDistance(a, b) {
+    if (!a || !b || a.length !== b.length) return 999;
+    let d = 0;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+    return d;
+  }
+
+  function findClickableTarget(img) {
+    return img.closest('button, [role="button"], [data-testid], [draggable="true"], li, .slot') || img;
+  }
+
+  function scanOffscreenBait() {
+    const { vw, vh } = getViewportSize();
+    const imgs = [...document.querySelectorAll('img.pixelated, img.w-8.h-8, img[alt], img[src]')].filter(el => {
+      if (!visible(el) || panel.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 16 && r.height >= 16;
+    });
+    const list = [];
+    for (const img of imgs) {
+      const r = img.getBoundingClientRect();
+      const isOffscreen = r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw || r.top > vh * 0.85;
+      if (!isOffscreen) continue;
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      const name = `${img.getAttribute('alt') || ''} ${img.getAttribute('title') || ''} ${src.split('/').pop()?.split('?')[0] || ''}`.trim();
+      if (!isBaitName(name)) continue;
+      list.push({ name, target: findClickableTarget(img), score: getBaitRarityScore(img) });
+    }
+    list.sort((a, b) => b.score - a.score);
+    return list;
+  }
+
+  function hasHotbarBait() {
+    if (scanPointPx('bait')) return true;
+    const { vh } = getViewportSize();
+    const hbImgs = [...document.querySelectorAll('img.pixelated, img.w-8.h-8, img[alt], img[src]')].filter(el => {
+      if (!visible(el) || panel.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 16 && r.height >= 16 && r.top >= vh * 0.62 && r.top <= vh * 0.98;
+    });
+    return hbImgs.some(img => {
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      const name = `${img.getAttribute('alt') || ''} ${img.getAttribute('title') || ''} ${src.split('/').pop()?.split('?')[0] || ''}`.trim();
+      return isBaitName(name);
+    });
+  }
+
+  async function clickOffscreenBaitWithoutDrop(gen) {
+    const baits = scanOffscreenBait();
+    if (!baits.length) return false;
+    const bait = baits[0];
+    try { bait.target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+    await sleep(CFG.dropAfterScrollMs);
+    if (gen !== state.dropGeneration) return false;
+    const r = bait.target.getBoundingClientRect();
+    const ok = dispatchTapTarget(bait.target, Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2));
+    await sleep(CFG.dropAfterSummonTapMs);
+    return ok;
+  }
+
+  function scanOffscreenFish() {
+    const { vw, vh } = getViewportSize();
+    const imgs = [...document.querySelectorAll('img.pixelated, img.w-8.h-8, img[alt]')].filter(el => {
+      if (!visible(el) || panel.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 16 && r.height >= 16;
+    });
+    const list = [];
+    for (const img of imgs) {
+      const r = img.getBoundingClientRect();
+      const isOffscreen = r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw || r.top > vh * 0.85;
+      if (!isOffscreen) continue;
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      const name = (img.getAttribute('alt') || img.getAttribute('title') || src.split('/').pop()?.split('?')[0] || 'item').trim();
+      if (!isFishOffscreenName(name)) continue;
+      list.push({ name, target: findClickableTarget(img), fp: computeImageFingerprint(img) });
+    }
+    return list;
+  }
+
+  function matchHotbarFish(targetFp) {
+    const { vh } = getViewportSize();
+    const hbImgs = [...document.querySelectorAll('img.pixelated, img.w-8.h-8, img[alt]')].filter(el => {
+      if (!visible(el) || panel.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 16 && r.height >= 16 && r.top >= vh * 0.62 && r.top <= vh * 0.98;
+    });
+    let best = null, bestScore = Infinity;
+    for (const img of hbImgs) {
+      const fp = computeImageFingerprint(img);
+      const r = img.getBoundingClientRect();
+      let score = 999;
+      if (targetFp?.hash && fp.hash) score = hammingDistance(targetFp.hash, fp.hash);
+      else if (targetFp?.key && fp.key === targetFp.key) score = 18;
+      if (score < bestScore) {
+        bestScore = score;
+        best = { target: findClickableTarget(img), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      }
+    }
+    return best;
+  }
+
+  function findSheetDropAction() {
+    const els = [...document.querySelectorAll('button, [role="button"], div, a')].filter(el => {
+      if (!visible(el) || panel.contains(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 32 || r.height < 18 || r.height > 120) return false;
+      const txt = ((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 28) return false;
+      return /^all\s*\(\d+\)$/i.test(txt) || /^drop$/i.test(txt);
+    });
+    const allBtn = els.find(el => /^all\s*\(\d+\)$/i.test(((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim()));
+    if (allBtn) return allBtn;
+    return els.find(el => /^drop$/i.test(((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim())) || null;
+  }
+
+  async function runAutoDropSequence(gen, { manual = false } = {}) {
+    if (state.dropRunning) return;
+    if (!manual && !state.autoRunning) return;
+    state.dropRunning = true;
+    state.dropLastError = '';
+    const wasAutoRunning = state.autoRunning;
+    if (wasAutoRunning && state.autoHeld) attemptAutoRelease();
+    if (wasAutoRunning) releaseAllArrowKeys();
+    phaseSet('dropping_fish');
+    try {
+      // 1. Klik bait offscreen terlebih dahulu tanpa melakukan drop pada bait tersebut
+      await clickOffscreenBaitWithoutDrop(gen);
+      if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
+
+      // 2. Cek hotbar sebagai info saja; jika belum ada, jangan throw error / jangan gagalkan drop
+      if (!hasHotbarBait()) {
+        state.dropLastError = '';
+        state.calibrationMessage = 'Bait belum di hotbar (sudah dicoba munculkan tanpa drop) -> lanjut drop ikan.';
+        requestPanelUpdate(true);
+      }
+
+      const initialList = scanOffscreenFish();
+      if (!initialList.length) {
+        if (wasAutoRunning) forceResumeFishing('no_fish_offscreen');
+        else {
+          state.dropRunning = false;
+          state.dropLastError = 'no_fish_offscreen';
+          state.autoPhase = 'off';
+          state.calibrationMessage = 'Drop Now: tidak ada ikan offscreen.';
+          requestPanelUpdate(true);
+        }
+        return;
+      }
+
+      let guard = 0;
+      let droppedInRun = 0;
+      while ((manual || state.autoRunning) && gen === state.dropGeneration && guard < CFG.dropMaxItemsPerRun) {
+        guard++;
+        const list = scanOffscreenFish();
+        if (!list.length) break;
+        const item = list[0];
+
+        try { item.target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+        await sleep(CFG.dropAfterScrollMs);
+        if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
+
+        const rItem = item.target.getBoundingClientRect();
+        dispatchTapTarget(item.target, Math.round(rItem.left + rItem.width / 2), Math.round(rItem.top + rItem.height / 2));
+        await sleep(CFG.dropAfterSummonTapMs);
+        if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
+
+        const hb = matchHotbarFish(item.fp);
+        const holdTarget = hb?.target || item.target;
+        const hx = hb?.x ?? Math.round(rItem.left + rItem.width / 2);
+        const hy = hb?.y ?? Math.round(rItem.top + rItem.height / 2);
+        await sleep(CFG.dropBeforeHoldMs);
+        if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
+
+        const held = await dispatchHoldTarget(holdTarget, hx, hy, CFG.dropHoldMs);
+        if (!held) throw new Error('hold_failed');
+        await sleep(CFG.dropAfterSheetOpenMs);
+        if ((manual ? false : !state.autoRunning) || gen !== state.dropGeneration) return;
+
+        const actBtn = findSheetDropAction();
+        if (!actBtn) throw new Error('sheet_drop_not_found');
+        const ar = actBtn.getBoundingClientRect();
+        const tapped = dispatchTapTarget(actBtn, Math.round(ar.left + ar.width / 2), Math.round(ar.top + ar.height / 2));
+        if (!tapped) throw new Error('sheet_tap_failed');
+        state.dropDroppedTotal++;
+        droppedInRun++;
+        markCycleActivity(now());
+        await sleep(CFG.dropAfterActionMs + CFG.dropBetweenCyclesMs);
+      }
+
+      state.doorsSinceDrop = 0;
+      state.dropRunning = false;
+      state.calibrationMessage = `Drop selesai (${droppedInRun} item)${wasAutoRunning ? ' -> lanjut fishing.' : '.'}`;
+      if (wasAutoRunning) forceResumeFishing('');
+      else {
+        state.autoPhase = 'off';
+        requestPanelUpdate(true);
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (wasAutoRunning) forceResumeFishing(reason || 'drop_error');
+      else {
+        state.dropRunning = false;
+        state.dropLastError = reason || 'drop_error';
+        state.autoPhase = 'off';
+        state.calibrationMessage = `Drop Now gagal (${state.dropLastError}).`;
+        requestPanelUpdate(true);
+      }
+    }
+  }
+
+  function triggerDropNow() {
+    clearDropTimer();
+    const gen = state.dropGeneration;
+    state.calibrationMessage = 'Drop Now dijalankan...';
+    requestPanelUpdate(true);
+    runAutoDropSequence(gen, { manual: true });
+  }
+
+  function schedulePostDoorAutoDrop() {
+    clearDropTimer();
+    if (!state.autoRunning || !state.dropEnabled || state.dropDoorThreshold <= 0) return;
+    if (state.doorsSinceDrop < state.dropDoorThreshold) return;
+
+    const gen = state.dropGeneration;
+    phaseSet('drop_scan_wait');
+    state.calibrationMessage = `Masuk door ${state.doorsSinceDrop}x -> auto scan 6s...`;
+    state.dropScanTimer = setTimeout(() => {
+      if (!state.autoRunning || gen !== state.dropGeneration) return;
+      runAutoDropSequence(gen, { manual: false });
+    }, CFG.dropScanDelayMs);
   }
 
   function findBitePrompt() {
@@ -918,8 +1307,8 @@
   }
 
   function processWalkPatrol(t) {
-    if (!state.autoRunning || state.walkMode !== 'patrol') return;
-    if (state.autoPhase === 'reel' || state.autoPhase === 'punching_door' || state.autoPhase === 'tapping_door') return;
+    if (!state.autoRunning || state.walkMode !== 'patrol' || state.dropRunning) return;
+    if (state.autoPhase === 'reel' || state.autoPhase === 'punching_door' || state.autoPhase === 'tapping_door' || state.autoPhase === 'drop_scan_wait' || state.autoPhase === 'dropping_fish') return;
     if (t - state.lastWalkAt < CFG.walkIntervalMs) return;
     pulseArrowKey(state.walkDir, CFG.walkPulseMs);
     state.lastWalkAt = t;
@@ -933,6 +1322,8 @@
     enforceStallRecastSafety(t);
     if (!state.autoRunning) return;
     processWalkPatrol(t);
+
+    if (state.dropRunning || state.autoPhase === 'drop_scan_wait' || state.autoPhase === 'dropping_fish') return;
 
     const elapsed = t - state.autoPhaseStartedAt;
 
@@ -982,7 +1373,21 @@
     }
     if (state.autoPhase === 'waiting_world_ready') {
       if (!state.worldWaitStartedAt) state.worldWaitStartedAt = t;
-      if (isWorldReadyForFishing(t)) { state.catchesSinceDoor = 0; state.doorSequenceAttempts = 0; state.worldWaitStartedAt = 0; state.worldQuietSince = null; resetCycleTracking(); phaseSet('casting_bait'); return; }
+      if (isWorldReadyForFishing(t)) {
+        state.catchesSinceDoor = 0;
+        state.doorEntriesTotal++;
+        state.doorsSinceDrop++;
+        state.doorSequenceAttempts = 0;
+        state.worldWaitStartedAt = 0;
+        state.worldQuietSince = null;
+        resetCycleTracking();
+        if (state.dropEnabled && state.dropDoorThreshold > 0 && state.doorsSinceDrop >= state.dropDoorThreshold) {
+          schedulePostDoorAutoDrop();
+          return;
+        }
+        phaseSet('casting_bait');
+        return;
+      }
       if (!hasLoadingOverlay() && state.doorSequenceAttempts < CFG.doorMaxTapAttempts && (t - state.doorLastSequenceAt >= CFG.doorRetryWaitMs)) { phaseSet('punching_door'); return; }
       if (t - state.worldWaitStartedAt >= CFG.worldReadyTimeoutMs + 6000) recoverToCast('world_timeout', t);
       return;
@@ -1032,7 +1437,7 @@
   }
 
   function trackFrame() {
-    if (!state.autoRunning) return;
+    if (!state.autoRunning || state.dropRunning || state.autoPhase === 'drop_scan_wait') return;
     const t = now(), reel = findReel();
     if (!reel) {
       state.reel = null; state.fishTrack = null; state.boxTrack = null; state.motionVelocityHistory = [];
@@ -1067,6 +1472,8 @@
   function startAuto() {
     if (state.autoRunning) return;
     const t = now();
+    clearDropTimer();
+    state.dropRunning = false;
     state.autoRunning = true; state.autoRunStartedAt = t; state.lastGemGainAt = t; state.lastCycleActivityAt = t;
     state.lastReelProgressMoveAt = t; state.lastObservedProgress = null; state.recoveryCount = 0; state.dispatchRetryCount = 0;
     state.autoHeld = false; state.autoHoldStartedAt = null; state.autoLastSwitchAt = 0; state.autoWaitFrames = 0; state.autoLastDirection = 'unknown';
@@ -1082,6 +1489,8 @@
   function stopAuto(reason = 'manual_stop') {
     if (reason === 'no_gems_timeout' && !state.securityEnabled) { recoverToCast(reason); return; }
     const t = now();
+    clearDropTimer();
+    state.dropRunning = false;
     if (state.autoRunning && state.autoRunStartedAt != null) state.autoActiveAccumMs += Math.max(0, t - state.autoRunStartedAt);
     state.autoRunning = false; state.autoRunStartedAt = null;
     if (state.autoHeld) attemptAutoRelease();
@@ -1089,6 +1498,26 @@
     clearInterval(state.trackTimer); state.trackTimer = null;
     resetCycleTracking(); state.autoWaitFrames = 0; state.autoLastDirection = 'unknown'; state.autoPhase = 'off';
     state.stopReason = reason;
+    requestPanelUpdate(true);
+  }
+
+  function toggleAutoDrop() {
+    state.dropEnabled = !state.dropEnabled;
+    try { localStorage.setItem(CFG.dropEnabledStorageKey, state.dropEnabled ? '1' : '0'); } catch (_) {}
+    if (!state.dropEnabled) {
+      clearDropTimer();
+      state.dropRunning = false;
+      if (state.autoRunning && (state.autoPhase === 'drop_scan_wait' || state.autoPhase === 'dropping_fish')) {
+        forceResumeFishing('');
+      }
+    }
+    state.calibrationMessage = state.dropEnabled ? 'Auto Drop: ON (scan 6s setelah door).' : 'Auto Drop: OFF.';
+    requestPanelUpdate(true);
+  }
+
+  function setDropDoorThreshold(val) {
+    state.dropDoorThreshold = Math.max(0, Math.min(99, Math.floor(val)));
+    try { localStorage.setItem(CFG.dropDoorThresholdStorageKey, String(state.dropDoorThreshold)); } catch (_) {}
     requestPanelUpdate(true);
   }
 
@@ -1156,7 +1585,7 @@
 
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;height:495px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:296px;height:575px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
   panel.innerHTML = `
     <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none">
       <span id="nfa-title-text">Auto Fishing V${CFG.version}</span>
@@ -1177,8 +1606,15 @@
       </div>
       <div class="nfa-grid-top">
         <button data-act="autoToggle" style="border:1px solid #60a5fa;border-radius:7px;padding:8px;background:#1d4ed8;color:#fff;font-weight:700;font-size:12px">Start Auto</button>
-        <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:8px 6px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
+        <button id="nfa-drop-toggle-btn" data-act="dropToggle" style="border:1px solid #22c55e;border-radius:7px;padding:8px 6px;background:#0c2216;color:#86efac;font-weight:700;font-size:11px">Drop: ON</button>
       </div>
+      <button id="nfa-drop-now-btn" data-act="dropNow" style="border:1px solid #4ade80;border-radius:7px;padding:7px 8px;background:#14532d;color:#dcfce7;font-weight:700;font-size:11px">Drop Now (Scan & Buang)</button>
+      <div class="nfa-grid-door">
+        <button id="nfa-drop-door-btn" data-act="dropDoorPreset" style="border:1px solid #16a34a;border-radius:7px;padding:7px 8px;background:#0b1812;color:#bbf7d0;font-weight:700;font-size:11px;text-align:left">Drop Door: 3x (0)</button>
+        <button data-act="dropDoorMinus" style="padding:7px 11px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">-</button>
+        <button data-act="dropDoorPlus" style="padding:7px 11px;border:1px solid #16a34a;border-radius:7px;background:#0b1812;color:#fff;font-weight:700">+</button>
+      </div>
+      <button data-act="securityToggle" style="border:1px solid #3b82f6;border-radius:7px;padding:6px 8px;background:#0c1324;color:#fff;font-weight:700;font-size:11px">Sec: ON (10:00)</button>
       <div class="nfa-grid-2 nfa-cal-row">
         <button data-act="calBait" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Umpan</button>
         <button data-act="calWater" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Air</button>
@@ -1204,6 +1640,7 @@
       <div style="background:#090d16;border:1px solid #172554;border-radius:7px;padding:6px 7px;font-size:10px;color:#e2e8f0">
         <div id="nfa-cal">Kalibrasi: U belum · A belum · G belum · K belum · P belum</div>
         <div id="nfa-phase" style="margin-top:2px">Fase: off</div>
+        <div id="nfa-drop-info" style="margin-top:2px;color:#86efac">Drop: total 0 · err —</div>
         <div id="nfa-debug" style="margin-top:2px;color:#93c5fd">Baca gems: —</div>
       </div>
       <div id="nfa-message" style="font-size:11px;font-weight:700;color:#60a5fa"></div>
@@ -1231,14 +1668,19 @@
   const miniSummary = panel.querySelector('#nfa-mini-summary'), fullBodyEls = [...panel.querySelectorAll('.nfa-full-body')];
   const minBtn = panel.querySelector('[data-act="minimize"]'), badgeEl = panel.querySelector('#nfa-badge');
   const autoToggleBtns = [...panel.querySelectorAll('[data-act="autoToggle"]')];
+  const dropToggleBtn = panel.querySelector('#nfa-drop-toggle-btn');
+  const dropNowBtn = panel.querySelector('#nfa-drop-now-btn');
+  const dropDoorBtn = panel.querySelector('#nfa-drop-door-btn');
   const secBtn = panel.querySelector('[data-act="securityToggle"]');
   const miniGemsEl = panel.querySelector('#nfa-mini-gems'), miniRuntimeEl = panel.querySelector('#nfa-mini-runtime');
   const actionEl = panel.querySelector('#nfa-action'), totalGemsEl = panel.querySelector('#nfa-total-gems');
   const gemsMetaEl = panel.querySelector('#nfa-gems-meta'), lastGemsEl = panel.querySelector('#nfa-last-gems');
   const walkModeBtn = panel.querySelector('#nfa-walk-mode-btn');
   const doorBtn = panel.querySelector('#nfa-door-cycle-btn'), calEl = panel.querySelector('#nfa-cal');
-  const phaseEl = panel.querySelector('#nfa-phase'), debugEl = panel.querySelector('#nfa-debug'), messageEl = panel.querySelector('#nfa-message');
+  const phaseEl = panel.querySelector('#nfa-phase'), dropInfoEl = panel.querySelector('#nfa-drop-info');
+  const debugEl = panel.querySelector('#nfa-debug'), messageEl = panel.querySelector('#nfa-message');
   const DOOR_PRESETS = [0, 3, 5, 8, 10, 15];
+  const DROP_DOOR_PRESETS = [0, 1, 2, 3, 5, 8, 10];
 
   function applySavedPanelSize() {
     try {
@@ -1291,6 +1733,11 @@
     b.addEventListener('click', () => {
       const act = b.dataset.act;
       if (act === 'autoToggle') state.autoRunning ? stopAuto('manual_stop') : startAuto();
+      if (act === 'dropToggle') toggleAutoDrop();
+      if (act === 'dropNow') triggerDropNow();
+      if (act === 'dropDoorPreset') { const i = DROP_DOOR_PRESETS.indexOf(state.dropDoorThreshold); setDropDoorThreshold(i >= 0 ? DROP_DOOR_PRESETS[(i + 1) % DROP_DOOR_PRESETS.length] : 3); }
+      if (act === 'dropDoorMinus') setDropDoorThreshold(state.dropDoorThreshold - 1);
+      if (act === 'dropDoorPlus') setDropDoorThreshold(state.dropDoorThreshold + 1);
       if (act === 'securityToggle') toggleSecurity();
       if (act === 'calBait') { state.calibrationMode = 'bait'; state.calibrationMessage = 'Ketuk posisi umpan (fallback scan).'; }
       if (act === 'calWater') { state.calibrationMode = 'water'; state.calibrationMessage = 'Ketuk area air.'; }
@@ -1308,7 +1755,7 @@
       if (act === 'doorCyclePreset') { const i = DOOR_PRESETS.indexOf(state.doorAfterCatches); setDoorAfterCatches(i >= 0 ? DOOR_PRESETS[(i + 1) % DOOR_PRESETS.length] : 5); }
       if (act === 'doorMinus') setDoorAfterCatches(state.doorAfterCatches - 1);
       if (act === 'doorPlus') setDoorAfterCatches(state.doorAfterCatches + 1);
-      if (act === 'resetTotal') { state.totalGems = 0; state.catchCount = 0; state.catchesSinceDoor = 0; state.lastGems = null; }
+      if (act === 'resetTotal') { state.totalGems = 0; state.catchCount = 0; state.catchesSinceDoor = 0; state.doorEntriesTotal = 0; state.doorsSinceDrop = 0; state.dropDroppedTotal = 0; state.dropLastError = ''; state.lastGems = null; }
       if (act === 'toggleMarkers') { state.markersHidden = !state.markersHidden; try { localStorage.setItem(CFG.markersHiddenKey, state.markersHidden ? '1' : '0'); } catch (_) {} renderCalibrationMarkers(); }
       requestPanelUpdate(true);
     });
@@ -1366,16 +1813,31 @@
     miniGemsEl.textContent = `${formatNum(state.totalGems)} Gems`;
     miniRuntimeEl.textContent = formatRuntime(getAutoRuntimeMs(t));
     if (panelMinimized) { applyPanelAntiOverlap(); return; }
+    if (dropToggleBtn) {
+      dropToggleBtn.textContent = state.dropEnabled ? 'Drop: ON' : 'Drop: OFF';
+      dropToggleBtn.style.borderColor = state.dropEnabled ? '#22c55e' : '#475569';
+      dropToggleBtn.style.color = state.dropEnabled ? '#86efac' : '#94a3b8';
+    }
+    if (dropNowBtn) {
+      dropNowBtn.textContent = state.dropRunning ? 'Dropping...' : 'Drop Now (Scan & Buang)';
+      dropNowBtn.disabled = state.dropRunning;
+    }
+    if (dropDoorBtn) {
+      dropDoorBtn.textContent = state.dropDoorThreshold > 0
+        ? `Drop Door: ${state.dropDoorThreshold}x (${state.doorsSinceDrop})`
+        : `Drop Door: OFF (${state.doorsSinceDrop})`;
+    }
     if (secBtn) secBtn.textContent = state.securityEnabled ? `Sec: ON (${formatCountdown(getSecurityRemainingMs(t))})` : 'Sec: OFF';
     if (walkModeBtn) walkModeBtn.textContent = state.walkMode === 'patrol' ? `Walk: ${state.walkDir.toUpperCase()}` : 'Walk: OFF';
-    actionEl.textContent = state.reloadingPage ? 'RELOADING' : (state.autoRunning ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase()) : 'IDLE');
+    actionEl.textContent = state.reloadingPage ? 'RELOADING' : (state.dropRunning ? 'DROPPING' : (state.autoRunning ? (state.autoPhase === 'reel' ? (state.autoHeld ? 'HOLD' : 'RELEASE') : state.autoPhase.toUpperCase()) : 'IDLE'));
     const avg = state.catchCount > 0 ? Math.round(state.totalGems / state.catchCount) : 0;
     totalGemsEl.textContent = formatNum(state.totalGems);
     gemsMetaEl.textContent = `${formatNum(state.catchCount)} tangkapan · avg ${formatNum(avg)}`;
     lastGemsEl.textContent = state.lastGems != null ? `Terakhir: +${formatNum(state.lastGems)}` : 'Terakhir: —';
     if (doorBtn) doorBtn.textContent = state.doorAfterCatches > 0 ? `Door: ${state.doorAfterCatches}x (${state.catchesSinceDoor})` : `Door: OFF (${state.catchesSinceDoor})`;
     calEl.textContent = `Kalibrasi: U ${isValidPoint(state.castPoints.bait) ? 'OK' : state.scanSource.bait} · A ${isValidPoint(state.castPoints.water) ? 'OK' : 'belum'} · G ${isValidPoint(state.castPoints.price) ? 'OK' : 'belum'} · K ${isValidPoint(state.castPoints.punch) ? 'OK' : 'belum'} · P ${isValidPoint(state.castPoints.door) ? 'OK' : 'belum'}`;
-    phaseEl.textContent = `Fase: ${state.autoPhase} · recover=${state.recoveryCount}`;
+    phaseEl.textContent = `Fase: ${state.autoPhase} · doorIn=${state.doorEntriesTotal} · rec=${state.recoveryCount}`;
+    if (dropInfoEl) dropInfoEl.textContent = `Drop: total ${state.dropDroppedTotal} · err ${state.dropLastError || '—'}`;
     debugEl.textContent = isValidPoint(state.castPoints.price) ? `Baca gems: ${state.debug.rawPrice ?? '—'} -> ${state.debug.price != null ? formatNum(state.debug.price) : '—'}` : 'Baca gems: area gems belum dikalibrasi';
     messageEl.textContent = state.calibrationMessage || (state.autoRunning ? '' : (state.stopReason ? `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}` : ''));
     applyPanelAntiOverlap();
@@ -1412,6 +1874,7 @@
   const catchTimer = setInterval(scanCatch, CFG.catchScanIntervalMs);
 
   const cleanup = () => {
+    clearDropTimer();
     saveCastPoints();
     stopAuto('manual_stop');
     clearInterval(watchdogTimer);
