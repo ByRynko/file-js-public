@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Neotopia Fishing Auto V3.15.7 - TM Responsive Scan + Walk
+// @name         Neotopia Fishing Auto V3.15.7 - TM Bait Scan + Cal Door + Reset
 // @namespace    neotopia-fishing-auto
-// @version      3.15.7-tm.7-resp-scan-walk
-// @description  Auto fishing Tampermonkey userscript with responsive Android/PC scan, bait rarity priority, punch scan + calibration fallback, ArrowLeft/ArrowRight walk controls, and anti-overlap panel.
+// @version      3.15.7-tm.8-baitscan-caldoor-reset
+// @description  Auto fishing Tampermonkey userscript with rarity-based bait scan, calibrated punch/door entry, reset all calibration button, ArrowLeft/ArrowRight walk, and anti-overlap panel.
 // @match        https://playneotopia.com/*
 // @run-at       document-idle
 // @grant        none
@@ -18,7 +18,7 @@
   if (existingStyle) existingStyle.remove();
 
   const CFG = {
-    version: '3.15.7-TM-RESP-SCAN',
+    version: '3.15.7-TM-BAITSCAN-CALDOOR',
     castStorageKey: 'nfa3150-cast-points',
     markersHiddenKey: 'nfa-markers-hidden',
     doorCyclesStorageKey: 'nfa-door-cycles',
@@ -94,6 +94,7 @@
     { name: 'river', score: 1, pattern: /river/i }
   ];
 
+  // Scan hanya untuk bait; punch & door selalu memakai kalibrasi manual
   const SCAN_RULES = {
     bait: {
       selectors: [
@@ -105,16 +106,6 @@
       ],
       keywords: /\b(eclips\w*|prism\w*|glimme\w*|river\w*|bait|umpan|tackle)\b/i,
       maxAreaRatio: 0.12
-    },
-    punch: {
-      selectors: [
-        'button[class*="punch" i]',
-        '[data-testid*="punch" i]',
-        '[class*="punch" i], [id*="punch" i]',
-        '[class*="slot" i] img[alt*="punch" i], [class*="hotbar" i] button'
-      ],
-      keywords: /\b(punch|fist|strike|pull|hook)\b/i,
-      maxAreaRatio: 0.06
     }
   };
 
@@ -471,12 +462,10 @@
     const overlapsX = Math.min(rect.right, pr.right) - Math.max(rect.left, pr.left);
     const overlapsY = Math.min(rect.bottom, pr.bottom) - Math.max(rect.top, pr.top);
     if (overlapsX <= 0 || overlapsY <= 0) return false;
-    const overlapArea = overlapsX * overlapsY;
-    const elArea = Math.max(1, rect.width * rect.height);
-    return (overlapArea / elArea) > 0.65;
+    return ((overlapsX * overlapsY) / Math.max(1, rect.width * rect.height)) > 0.65;
   }
 
-  function collectDeepNodes(root, out, limit = 500) {
+  function collectDeepNodes(root, out, limit = 420) {
     if (!root || out.length >= limit) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let node = walker.currentNode;
@@ -488,8 +477,8 @@
   }
 
   function scanPointPx(which) {
-    const rule = SCAN_RULES[which];
-    if (!rule) return null;
+    if (which !== 'bait') return null;
+    const rule = SCAN_RULES.bait;
     const { vw, vh } = getViewportSize();
     const minSide = Math.max(18, Math.min(36, Math.round(Math.min(vw, vh) * 0.03)));
     const maxArea = vw * vh * rule.maxAreaRatio;
@@ -524,28 +513,21 @@
 
     if (!collected.size) return null;
     const candidates = [...collected];
+    const calPt = state.castPoints.bait
+      ? { x: state.castPoints.bait.x * vw, y: state.castPoints.bait.y * vh }
+      : null;
 
-    if (which === 'bait') {
-      const calPt = state.castPoints.bait
-        ? { x: state.castPoints.bait.x * vw, y: state.castPoints.bait.y * vh }
-        : null;
-      candidates.sort((a, b) => {
-        const diff = getBaitRarityScore(b) - getBaitRarityScore(a);
-        if (diff !== 0) return diff;
-        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-        if (calPt) {
-          const da = Math.hypot((ra.left + ra.width / 2) - calPt.x, (ra.top + ra.height / 2) - calPt.y);
-          const db = Math.hypot((rb.left + rb.width / 2) - calPt.x, (rb.top + rb.height / 2) - calPt.y);
-          return da - db;
-        }
-        return (rb.width * rb.height) - (ra.width * ra.height);
-      });
-    } else {
-      candidates.sort((a, b) => {
-        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-        return (rb.width * rb.height) - (ra.width * ra.height);
-      });
-    }
+    candidates.sort((a, b) => {
+      const diff = getBaitRarityScore(b) - getBaitRarityScore(a);
+      if (diff !== 0) return diff;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      if (calPt) {
+        const da = Math.hypot((ra.left + ra.width / 2) - calPt.x, (ra.top + ra.height / 2) - calPt.y);
+        const db = Math.hypot((rb.left + rb.width / 2) - calPt.x, (rb.top + rb.height / 2) - calPt.y);
+        return da - db;
+      }
+      return (rb.width * rb.height) - (ra.width * ra.height);
+    });
 
     const best = candidates[0];
     const r = best.getBoundingClientRect();
@@ -684,14 +666,15 @@
   }
 
   function calibratedPoint(which) {
-    if (which === 'bait' || which === 'punch') {
-      const scanned = scanPointPx(which);
+    if (which === 'bait') {
+      const scanned = scanPointPx('bait');
       if (scanned) {
-        state.scanSource[which] = 'scan';
+        state.scanSource.bait = 'scan';
         return scanned;
       }
-      state.scanSource[which] = 'cal';
+      state.scanSource.bait = 'cal';
     }
+    if (which === 'punch') state.scanSource.punch = 'cal';
     const p = state.castPoints[which];
     if (!p) return null;
     const { vw, vh } = getViewportSize();
@@ -702,8 +685,18 @@
   }
 
   function hasPointFor(which) {
-    if (which === 'bait' || which === 'punch') return Boolean(state.castPoints[which] || scanPointPx(which));
+    if (which === 'bait') return Boolean(state.castPoints.bait || scanPointPx('bait'));
     return Boolean(state.castPoints[which]);
+  }
+
+  function resetAllCalibration() {
+    state.calibrationMode = null;
+    state.castPoints = { bait: null, water: null, price: null, punch: null, door: null };
+    state.scanSource.punch = 'cal';
+    try { localStorage.removeItem(CFG.castStorageKey); } catch (_) {}
+    renderCalibrationMarkers();
+    state.calibrationMessage = 'Semua kalibrasi (U, A, G, K, P) telah direset.';
+    requestPanelUpdate(true);
   }
 
   function fallbackWaterPoint() {
@@ -713,7 +706,7 @@
 
   function logDoorSequence(step, pt, ok) {
     try {
-      console.log(`[NFA-TEST] ${step}`, pt, 'ok=', ok, 'src=', state.scanSource?.punch);
+      console.log(`[NFA-DOOR] ${step}`, pt, 'ok=', ok, 'src=cal');
     } catch (_) {}
   }
 
@@ -913,7 +906,12 @@
       if ((elapsed >= CFG.postCatchDelayMs && absentLongEnough && !state.reel && !findReel()) || elapsed >= 12000) {
         resetCycleTracking();
         if (state.doorAfterCatches > 0 && state.catchesSinceDoor >= state.doorAfterCatches) {
-          if (!hasPointFor('punch') || !state.castPoints.door) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
+          if (!state.castPoints.punch || !state.castPoints.door) {
+            state.catchesSinceDoor = 0;
+            state.calibrationMessage = 'Punch/Door belum dikalibrasi -> lanjut cast.';
+            phaseSet('casting_bait');
+            return;
+          }
           state.doorSequenceAttempts = 0; state.doorLastSequenceAt = 0; phaseSet('punching_door'); return;
         }
         phaseSet('casting_bait');
@@ -921,7 +919,7 @@
       return;
     }
     if (state.autoPhase === 'punching_door' && elapsed >= 120) {
-      if (!hasPointFor('punch') || !state.castPoints.door) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
+      if (!state.castPoints.punch || !state.castPoints.door) { state.catchesSinceDoor = 0; phaseSet('casting_bait'); return; }
       const punchPt = calibratedPoint('punch');
       const ok = dispatchTapAt(punchPt);
       logDoorSequence('punching_door', punchPt, ok);
@@ -1102,7 +1100,7 @@
 
   const panel = document.createElement('div');
   panel.id = 'neotopia-fishing-auto-panel';
-  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;height:465px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
+  panel.style.cssText = 'position:fixed;z-index:2147483647;left:8px;top:8px;right:auto;padding:9px;font:12px/1.35 Arial,sans-serif;width:286px;height:495px;max-width:calc(100vw - 12px);max-height:94vh;box-sizing:border-box;';
   panel.innerHTML = `
     <div id="nfa-drag-handle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:700;padding:7px 8px;border-radius:8px;background:#0d1322;border:1px solid #1e3a8a;cursor:move;touch-action:none">
       <span id="nfa-title-text">Auto Fishing V${CFG.version}</span>
@@ -1132,6 +1130,7 @@
         <button data-act="calPunch" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Punch</button>
         <button data-act="calDoor" style="border:1px solid #1e40af;border-radius:6px;padding:6px 4px;background:#0b101b;color:#fff;font-size:11px;font-weight:700">Set Door</button>
       </div>
+      <button data-act="resetCal" style="border:1px solid #991b1b;border-radius:6px;padding:6px 8px;background:#2a0d12;color:#fca5a5;font-size:11px;font-weight:700">Reset Kalibrasi</button>
       <div class="nfa-grid-3">
         <button data-act="walkLeft" style="border:1px solid #1e40af;border-radius:6px;padding:6px 5px;background:#0c1324;color:#fff;font-size:11px;font-weight:700">← Kiri</button>
         <button id="nfa-walk-mode-btn" data-act="walkMode" style="border:1px solid #2563eb;border-radius:6px;padding:6px 5px;background:#0c1324;color:#93c5fd;font-size:11px;font-weight:700">Walk: OFF</button>
@@ -1239,8 +1238,9 @@
       if (act === 'calBait') { state.calibrationMode = 'bait'; state.calibrationMessage = 'Ketuk posisi umpan (fallback scan).'; }
       if (act === 'calWater') { state.calibrationMode = 'water'; state.calibrationMessage = 'Ketuk area air.'; }
       if (act === 'calPrice') { state.calibrationMode = 'price'; state.calibrationMessage = 'Ketuk area gems.'; }
-      if (act === 'calPunch') { state.calibrationMode = 'punch'; state.calibrationMessage = 'Ketuk tombol punch (fallback scan).'; }
+      if (act === 'calPunch') { state.calibrationMode = 'punch'; state.calibrationMessage = 'Ketuk tombol punch untuk masuk door.'; }
       if (act === 'calDoor') { state.calibrationMode = 'door'; state.calibrationMessage = 'Ketuk posisi door.'; }
+      if (act === 'resetCal') resetAllCalibration();
       if (act === 'walkLeft') { state.walkDir = 'left'; pulseArrowKey('left', CFG.walkPulseMs); state.calibrationMessage = 'Input ArrowLeft dikirim.'; }
       if (act === 'walkRight') { state.walkDir = 'right'; pulseArrowKey('right', CFG.walkPulseMs); state.calibrationMessage = 'Input ArrowRight dikirim.'; }
       if (act === 'walkMode') {
@@ -1316,7 +1316,7 @@
     gemsMetaEl.textContent = `${formatNum(state.catchCount)} tangkapan · avg ${formatNum(avg)}`;
     lastGemsEl.textContent = state.lastGems != null ? `Terakhir: +${formatNum(state.lastGems)}` : 'Terakhir: —';
     if (doorBtn) doorBtn.textContent = state.doorAfterCatches > 0 ? `Door: ${state.doorAfterCatches}x (${state.catchesSinceDoor})` : `Door: OFF (${state.catchesSinceDoor})`;
-    calEl.textContent = `Kalibrasi: U ${state.castPoints.bait ? 'OK' : state.scanSource.bait} · A ${state.castPoints.water ? 'OK' : 'belum'} · G ${state.castPoints.price ? 'OK' : 'belum'} · K ${state.castPoints.punch ? 'OK' : state.scanSource.punch} · P ${state.castPoints.door ? 'OK' : 'belum'}`;
+    calEl.textContent = `Kalibrasi: U ${state.castPoints.bait ? 'OK' : state.scanSource.bait} · A ${state.castPoints.water ? 'OK' : 'belum'} · G ${state.castPoints.price ? 'OK' : 'belum'} · K ${state.castPoints.punch ? 'OK' : 'belum'} · P ${state.castPoints.door ? 'OK' : 'belum'}`;
     phaseEl.textContent = `Fase: ${state.autoPhase} · recover=${state.recoveryCount}`;
     debugEl.textContent = state.castPoints.price ? `Baca gems: ${state.debug.rawPrice ?? '—'} -> ${state.debug.price != null ? formatNum(state.debug.price) : '—'}` : 'Baca gems: area gems belum dikalibrasi';
     messageEl.textContent = state.calibrationMessage || (state.autoRunning ? '' : (state.stopReason ? `Auto berhenti: ${STOP_LABELS[state.stopReason] || state.stopReason}` : ''));
